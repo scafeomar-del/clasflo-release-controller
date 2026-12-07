@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small, fail-closed helpers shared by the reusable release workflows."""
 
+import base64
 import hashlib
 import json
 import pathlib
@@ -156,22 +157,18 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
     actual_uri = (f"gs://{storage.get('bucket')}/{storage.get('object')}"
                    if storage.get("bucket") and storage.get("object") else "")
-    if actual_uri:
-        if actual_uri != source_uri:
-            raise ValueError("Cloud Build ran from a different source archive")
-    else:
-        steps = build.get("steps", [])
-        download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
-                       step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
-                       for step in steps)
-        checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
-                      any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
-                          (source_sha in arg or "${_SOURCE_SHA}" in arg) and
-                          "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
-                          for arg in step.get("args", []))
-                      for step in steps)
-        if not download or not checked:
-            raise ValueError("Cloud Build did not download and verify the exact source archive")
+    if actual_uri != source_uri:
+        raise ValueError("Cloud Build ran from a different source archive")
+    provenance_hashes = build.get("sourceProvenance", {}).get("fileHashes", {})
+    expected_archive_hash = base64.b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii")
+    matching_hashes = [
+        item for key, hashes in provenance_hashes.items()
+        if key == source_uri or key.startswith(source_uri + "#")
+        for item in hashes.get("fileHash", [])
+    ]
+    if not any(item.get("type") == "SHA256" and item.get("value") == expected_archive_hash
+               for item in matching_hashes):
+        raise ValueError("Cloud Build source provenance does not match the exact archive SHA-256")
     expected_name = f"{image_uri}:{build.get('substitutions', {}).get('_IMAGE_TAG')}"
     match = next((item for item in build.get("results", {}).get("images", [])
                   if item.get("name") == expected_name and item.get("digest") == digest), None)
@@ -214,9 +211,15 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                           "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
                           for arg in step.get("args", []))
                       for step in steps)
+        dependencies = predicate.get("buildDefinition", {}).get("resolvedDependencies", [])
+        source_material_matches = any(
+            (item.get("uri") == source_uri or item.get("uri", "").startswith(source_uri + "#"))
+            and item.get("digest", {}).get("sha256") == source_archive_sha256
+            for item in dependencies
+        )
         source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
                           substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
-                          download and checked)
+                          source_material_matches)
         resource_name = signed_build.get("name", "")
         invocation_matches = (invocation == build_uri or
                               (invocation == build_id and resource_name ==
