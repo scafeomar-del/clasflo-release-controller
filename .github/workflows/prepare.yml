@@ -114,7 +114,7 @@ jobs:
           EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
         run: |
           set -euo pipefail
-          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer $REQUEST_TOKEN" "$REQUEST_URL&audience=https%3A%2F%2Fgithub.com%2F$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fgithub.com%2F$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
           TOKEN="$TOKEN" python3 - <<'PY'
           import base64, json, os, sys
           token = os.environ["TOKEN"].split(".")[1]
