@@ -217,7 +217,7 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
         if row is None:
             raise ValueError(f"migration lacks independently verified mapping: {change['path']}")
         version, name, expected_digest = row
-        match = re.fullmatch(r"supabase/migrations/(\\d{14})_(.+)\\.sql",
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql",
                              change["path"])
         if not match or version != match.group(1) or name != match.group(2):
             raise ValueError("schema evidence migration identity does not match its exact path")
