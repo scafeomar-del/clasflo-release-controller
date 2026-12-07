@@ -1,8 +1,11 @@
 import base64
 import hashlib
+import io
 import subprocess
+import zipfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from release_controller import (
@@ -148,7 +151,7 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an ancestor"):
             schema_check(unrelated, self.candidate, self.root)
 
-    def test_migration_source_hash_comes_from_candidate_commit(self):
+    def test_migration_source_hash_comes_from_candidate_commit_and_verified_run(self):
         path = self.root / MIGRATION
         path.parent.mkdir(parents=True)
         path.write_bytes(SQL)
@@ -156,18 +159,89 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("commit", "-m", "add migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
         path.write_bytes(b"uncommitted bytes")
-        with self.assertRaisesRegex(ValueError, "independently authenticated"):
+        with self.assertRaisesRegex(ValueError, "independently verified"):
             schema_check(self.baseline, candidate, self.root)
+
+        verification_sha = "d" * 40
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt",
+                             f"Applied candidate SQL: {sql_hash}\\n")
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
             "independent_verification": True,
-            "production_history": [{"version": "20990101", "name": "trial"}],
+            "candidate_sha": candidate,
             "verified_migrations": [{
-                "version": "20990101", "name": "trial", "path": MIGRATION,
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": verification_sha, "run_attempt": 1,
+                "event": "push", "workflow_id": 88,
+                "workflow_path": ".github/workflows/focused-migration.yml",
+                "repository_id": 100, "actor_id": 200,
+                "artifact_id": 99, "artifact_name": "focused-migrations-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run = {
+            "id": 77, "head_sha": verification_sha, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "push",
+            "workflow_id": 88,
+            "path": ".github/workflows/focused-migration.yml",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        artifacts = {"artifacts": [{
+            "id": 99, "expired": False, "digest": artifact_digest,
+            "name": "focused-migrations-77",
+        }]}
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, artifacts]), \\
+             patch("release_controller.urllib.request.urlopen") as download:
+            download.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            result = schema_check(self.baseline, candidate, self.root, evidence,
+                                  "read-token", "owner/repo")
+        self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
+        self.assertEqual(result["candidate_sha"], candidate)
+
+    def test_schema_evidence_rejects_failed_or_substituted_run_and_artifact(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "exact selected commit"):
+            schema_check(self.baseline, candidate, self.root, {
+                "independent_verification": True,
+                "candidate_sha": "e" * 40,
+            })
+        evidence = {
+            "independent_verification": True, "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": hashlib.sha256(SQL).hexdigest(),
             }],
+            "verification": {
+                "run_id": 77, "head_sha": "d" * 40, "run_attempt": 1,
+                "event": "push", "workflow_id": 88, "workflow_path": ".github/workflows/focused-migration.yml",
+                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
+                "artifact_name": "focused-migrations-77",
+                "artifact_digest": "sha256:" + "f" * 64,
+            },
         }
-        with self.assertRaisesRegex(ValueError, "independently authenticated"):
-            schema_check(self.baseline, candidate, self.root, evidence)
+        failed_run = {
+            "id": 77, "head_sha": "d" * 40, "status": "completed",
+            "conclusion": "failure", "run_attempt": 1, "event": "push",
+            "workflow_id": 88, "path": ".github/workflows/focused-migration.yml",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        with patch("release_controller._github_get_json", return_value=failed_run):
+            with self.assertRaisesRegex(ValueError, "conclusion"):
+                schema_check(self.baseline, candidate, self.root, evidence,
+                             "read-token", "owner/repo")
 
     def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
         build = {
