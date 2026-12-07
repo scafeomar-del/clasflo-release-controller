@@ -16,8 +16,13 @@ from release_controller import (schema_check, validate_candidate_manifest,
 
 
 def run(args, *, cwd=None, capture=True, timeout=3600, env=None):
-    result = subprocess.run(args, cwd=cwd, check=True, timeout=timeout, env=env,
-                            capture_output=capture, text=capture)
+    try:
+        result = subprocess.run(args, cwd=cwd, check=True, timeout=timeout, env=env,
+                                capture_output=capture, text=capture)
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            print(exc.stderr, file=__import__("sys").stderr, flush=True)
+        raise
     return result.stdout if capture else ""
 
 
