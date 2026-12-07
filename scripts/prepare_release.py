@@ -15,6 +15,14 @@ from release_controller import (schema_check, validate_candidate_manifest,
                                 reject_duplicate_candidate)
 
 
+def cloud_build_options():
+    return {
+        "requestedVerifyOption": "VERIFIED",
+        "logging": "CLOUD_LOGGING_ONLY",
+        "sourceProvenanceHash": ["SHA256"],
+    }
+
+
 def run(args, *, cwd=None, capture=True, timeout=3600, env=None):
     try:
         result = subprocess.run(args, cwd=cwd, check=True, timeout=timeout, env=env,
@@ -32,10 +40,9 @@ def main():
     source_sha = os.environ["SOURCE_SHA"]
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     project = os.environ["CLOUD_PROJECT"]
-    project_number = run(["gcloud", "projects", "describe", project,
-                          "--format=value(projectNumber)"]).strip()
+    project_number = os.environ["CLOUD_PROJECT_NUMBER"]
     if not project_number.isdigit():
-        raise SystemExit("Cloud project number could not be verified")
+        raise SystemExit("Cloud project number is invalid")
     region = os.environ["CLOUD_REGION"]
     repository = os.environ["ARTIFACT_REPOSITORY"]
     image_name = os.environ["IMAGE_NAME"]
@@ -53,7 +60,11 @@ def main():
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
         if actual != source_sha:
             raise SystemExit("checkout does not match the exact selected source SHA")
-        source_result = schema_check(baseline, source_sha, repo)
+        evidence = json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None
+        source_result = schema_check(
+            baseline, source_sha, repo, evidence,
+            os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
+        )
         archive_path = tmp / "source.tar.gz"
         archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
                                        check=True, capture_output=True, timeout=120).stdout
@@ -98,7 +109,7 @@ def main():
                 },
             ],
             "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
-            "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY"},
+            "options": cloud_build_options(),
             "substitutions": substitutions,
         }
         config_path = tmp / "cloudbuild.json"
@@ -106,9 +117,11 @@ def main():
         build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
         if not build_service_account.startswith("projects/"):
             build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        output = run(["gcloud", "builds", "submit", "--no-source", "--project", project,
+        output = run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", build_service_account,
+                      "--gcs-source-staging-dir",
+                      f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
                       "--format=json", "--quiet"], timeout=7200)
         submit = json.loads(output)
         build_id = submit.get("id")
@@ -141,7 +154,8 @@ def main():
             env=env, timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", f"{image_uri}@{digest}",
              "--provenance-path", str(provenance_path),
-             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
+             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker",
+             "--source-uri", source_uri], timeout=600)
         manifest = {
             "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,
