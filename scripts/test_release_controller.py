@@ -208,8 +208,7 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_uri=SOURCE_URI)
 
     def test_artifact_provenance_must_bind_cloud_build_id_and_digest(self):
-        build_uri = ("https://cloudbuild.googleapis.com/v1/projects/demo/"
-                     "locations/us-east1/builds/build-1")
+        build_uri = BUILD_ID
         payload = {
             "image_summary": {
                 "digest": DIGEST,
@@ -220,6 +219,7 @@ class ReleaseControllerTests(unittest.TestCase):
                     "slsaProvenance": {
                         "metadata": {"buildInvocationId": build_uri},
                         "recipe": {"arguments": {
+                            "name": "projects/demo/locations/us-east1/builds/build-1",
                             "substitutions": {
                                 "_SOURCE_SHA": SOURCE_SHA,
                                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
@@ -241,6 +241,12 @@ class ReleaseControllerTests(unittest.TestCase):
                                    build_id=BUILD_ID, project_id="demo", region="us-east1",
                                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                    source_uri=SOURCE_URI)
+        payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["recipe"]["arguments"]["name"] = "projects/other/locations/us-east1/builds/build-1"
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
+            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
+                                       build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                       source_uri=SOURCE_URI)
         payload["image_summary"]["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(ValueError, "different image digest"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
