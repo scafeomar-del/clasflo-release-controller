@@ -179,14 +179,14 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
         raise ValueError("Cloud Build result does not contain the exact Artifact Registry digest")
 
 
-def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, region,
+def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
                                source_sha, source_archive_sha256, source_uri):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
     if summary.get("fully_qualified_digest") != f"{image_uri}@{digest}":
         raise ValueError("Artifact Registry digest reference does not match the candidate")
-    build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/{project_id}/"
+    build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/{project_number}/"
                  f"locations/{region}/builds/{build_id}")
     provenance = payload.get("provenance_summary", {}).get("provenance", [])
     for record in provenance:
@@ -220,7 +220,7 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         resource_name = signed_build.get("name", "")
         invocation_matches = (invocation == build_uri or
                               (invocation == build_id and resource_name ==
-                               f"projects/{project_id}/locations/{region}/builds/{build_id}"))
+                               f"projects/{project_number}/locations/{region}/builds/{build_id}"))
         if (invocation_matches and subject_matches and source_matches and
                 envelope.get("payload") and envelope.get("signatures")):
             return record
