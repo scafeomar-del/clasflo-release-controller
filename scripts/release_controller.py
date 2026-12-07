@@ -196,6 +196,7 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         invocation = predicate.get("buildDefinition", {}).get("buildInvocationID")
         invocation = invocation or predicate.get("runDetails", {}).get("metadata", {}).get("invocationId")
         invocation = invocation or predicate.get("buildDefinition", {}).get("externalParameters", {}).get("buildInvocationID")
+        invocation = invocation or statement.get("slsaProvenance", {}).get("metadata", {}).get("buildInvocationId")
         subject = statement.get("subject", [])
         subject_matches = any(row.get("digest", {}).get("sha256") == digest.removeprefix("sha256:")
                               for row in subject)
