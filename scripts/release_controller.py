@@ -217,7 +217,11 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
                           substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
                           download and checked)
-        if (invocation == build_uri and subject_matches and source_matches and
+        resource_name = signed_build.get("name", "")
+        invocation_matches = (invocation == build_uri or
+                              (invocation == build_id and resource_name ==
+                               f"projects/{project_id}/locations/{region}/builds/{build_id}"))
+        if (invocation_matches and subject_matches and source_matches and
                 envelope.get("payload") and envelope.get("signatures")):
             return record
     raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
