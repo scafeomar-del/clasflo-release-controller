@@ -1,0 +1,155 @@
+import hashlib
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from release_controller import (
+    classify_paths,
+    path_risk,
+    schema_check,
+    verify_artifact_provenance,
+    verify_build_record,
+)
+
+
+MIGRATION = "supabase/migrations/20990101000000_trial.sql"
+SQL = b"create table public.trial (id uuid primary key);\n"
+SOURCE_SHA = "a" * 40
+BUILD_ID = "build-1"
+IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
+DIGEST = "sha256:" + "b" * 64
+ARCHIVE_SHA = "c" * 64
+SOURCE_URI = "gs://demo-source/source.tar.gz"
+
+
+class ReleaseControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.git("init", "-q")
+        self.git("config", "user.email", "controller-test@example.invalid")
+        self.git("config", "user.name", "Controller Test")
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline")
+        self.baseline = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        (self.root / "README.md").write_text("candidate\n", encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "candidate")
+        self.candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True,
+                              capture_output=True, timeout=10)
+
+    def test_high_risk_precedes_font_and_style_rules(self):
+        for path in (
+            "components/teacher/submissions/print/authentication.css",
+            "components/security/theme.scss",
+            ".github/workflows/fonts.woff2",
+            "app/api/identity/theme.css",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(path_risk(path), "high")
+        result = classify_paths([
+            "public/fonts/classroom.woff2",
+            "components/teacher/submissions/print/PrintableView.tsx",
+            "app/styles/globals.css",
+            "app/api/security/theme.css",
+        ])
+        self.assertEqual(result["risk"], "high")
+        self.assertEqual(path_risk("components/teacher/submissions/print/PrintableView.tsx"), "medium")
+        self.assertEqual(path_risk("app/styles/globals.css"), "medium")
+
+    def test_unknown_changes_default_to_medium(self):
+        self.assertEqual(path_risk("components/unclassified/Widget.tsx"), "medium")
+
+    def test_no_migration_diff_passes_without_historical_reconciliation(self):
+        result = schema_check(self.baseline, self.candidate, self.root)
+        self.assertTrue(result["compatible"])
+        self.assertEqual(result["migration_changes"], [])
+
+    def test_non_ancestor_baseline_fails_closed(self):
+        self.git("checkout", "--orphan", "unrelated")
+        self.git("rm", "-rf", ".")
+        (self.root / "other.txt").write_text("other\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-m", "unrelated")
+        unrelated = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "not an ancestor"):
+            schema_check(unrelated, self.candidate, self.root)
+
+    def test_migration_source_hash_comes_from_candidate_commit(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        path.write_bytes(b"uncommitted bytes")
+        with self.assertRaisesRegex(ValueError, "independently authenticated"):
+            schema_check(self.baseline, candidate, self.root)
+        evidence = {
+            "independent_verification": True,
+            "production_history": [{"version": "20990101", "name": "trial"}],
+            "verified_migrations": [{
+                "version": "20990101", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": hashlib.sha256(SQL).hexdigest(),
+            }],
+        }
+        with self.assertRaisesRegex(ValueError, "independently authenticated"):
+            schema_check(self.baseline, candidate, self.root, evidence)
+
+    def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
+        build = {
+            "id": BUILD_ID,
+            "status": "SUCCESS",
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA,
+                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                            source_uri=SOURCE_URI)
+        build["substitutions"]["_SOURCE_SHA"] = "d" * 40
+        with self.assertRaisesRegex(ValueError, "exact application commit"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
+    def test_artifact_provenance_must_bind_cloud_build_id_and_digest(self):
+        build_uri = ("https://cloudbuild.googleapis.com/v1/projects/demo/"
+                     "locations/us-east1/builds/build-1")
+        payload = {
+            "image_summary": {
+                "digest": DIGEST,
+                "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
+            },
+            "provenance_summary": {"provenance": [{
+                "build": {"inTotoSlsaProvenanceV1": {
+                    "predicate": {
+                        "runDetails": {"metadata": {"invocationId": build_uri}},
+                    },
+                    "subject": [{"digest": {"sha256": "b" * 64}}],
+                }},
+                "envelope": {"payload": "signed", "signatures": [{"sig": "signed"}]},
+            }]},
+        }
+        verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
+                                   build_id=BUILD_ID, project_id="demo", region="us-east1")
+        payload["image_summary"]["digest"] = "sha256:" + "d" * 64
+        with self.assertRaisesRegex(ValueError, "different image digest"):
+            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
+                                       build_id=BUILD_ID, project_id="demo", region="us-east1")
+
+
+if __name__ == "__main__":
+    unittest.main()
