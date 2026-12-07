@@ -1,0 +1,109 @@
+name: Promote approved immutable candidate
+
+on:
+  workflow_call:
+    inputs:
+      controller_sha: { type: string, required: true }
+      allowed_repository_id: { type: string, required: true }
+      allowed_owner_id: { type: string, required: true }
+      allowed_actor_id: { type: string, required: true }
+      cloud_project: { type: string, required: true }
+      cloud_region: { type: string, required: true }
+      workload_identity_provider: { type: string, required: true }
+      promote_service_account: { type: string, required: true }
+      runtime_service_account: { type: string, required: true }
+      trial_service: { type: string, required: true }
+      baseline_image: { type: string, required: true }
+      schema_baseline_sha: { type: string, required: true }
+      artifact_repository: { type: string, required: true }
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+
+concurrency:
+  group: release-promotion-${{ github.repository_id }}-${{ inputs.trial_service }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository_id == inputs.allowed_repository_id &&
+      github.repository_owner_id == inputs.allowed_owner_id &&
+      github.actor_id == inputs.allowed_actor_id &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout merged private manifest commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the immutable reusable workflow claims
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_OWNER_ID: ${{ inputs.allowed_owner_id }}
+          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fgithub.com%2F$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          TOKEN="$TOKEN" python3 - <<'PY'
+          import base64, json, os, sys
+          token = os.environ["TOKEN"].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+          expected = {
+              "repository_id": os.environ["EXPECTED_REPOSITORY_ID"],
+              "repository_owner_id": os.environ["EXPECTED_OWNER_ID"],
+              "actor_id": os.environ["EXPECTED_ACTOR_ID"],
+              "ref": "refs/heads/main",
+              "event_name": "push",
+              "job_workflow_sha": os.environ["EXPECTED_CONTROLLER_SHA"],
+          }
+          workflow = "scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@" + expected["job_workflow_sha"]
+          if claims.get("job_workflow_ref") != workflow:
+              sys.exit("OIDC token does not name the pinned promote workflow")
+          for name, value in expected.items():
+              if str(claims.get(name, "")) != value:
+                  sys.exit("OIDC token claim mismatch: " + name)
+          PY
+      - name: Checkout the exact pinned controller source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: scafeomar-del/clasflo-release-controller
+          ref: ${{ inputs.controller_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Authenticate as the isolated promotion identity only
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.promote_service_account }}
+          project_id: ${{ inputs.cloud_project }}
+      - name: Install Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Verify approval and promote the exact digest
+        working-directory: source
+        env:
+          CLOUD_PROJECT: ${{ inputs.cloud_project }}
+          CLOUD_REGION: ${{ inputs.cloud_region }}
+          TRIAL_SERVICE: ${{ inputs.trial_service }}
+          RUNTIME_SERVICE_ACCOUNT: ${{ inputs.runtime_service_account }}
+          PROMOTE_SERVICE_ACCOUNT: ${{ inputs.promote_service_account }}
+          BASELINE_IMAGE: ${{ inputs.baseline_image }}
+          SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROLLER_DIR: ../controller
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
+        run: python3 ../controller/scripts/promote_release.py
