@@ -65,7 +65,7 @@ jobs:
           git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], "."))'
       - name: Run controller security tests
-        run: python3 -m unittest controller/scripts/test_release_controller.py
+        run: PYTHONPATH=controller/scripts python3 -m unittest discover -s controller/scripts -p 'test_release_controller.py'
       - name: Classify risk and run focused checks
         working-directory: source
         env:
