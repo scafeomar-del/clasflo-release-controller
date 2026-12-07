@@ -113,6 +113,8 @@ def main():
         output = run(["gcloud", "builds", "submit", source_uri, "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", build_service_account,
+                      "--gcs-source-staging-dir",
+                      f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
                       "--format=json", "--quiet"], timeout=7200)
         submit = json.loads(output)
         build_id = submit.get("id")
