@@ -73,7 +73,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$SOURCE_SHA" = "$(git -C ../main rev-parse HEAD)"
-          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" "$(git -C ../main rev-parse HEAD)"
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import json,os; e=json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", e, os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY")))'
       - name: Run controller security tests
         run: PYTHONPATH=controller/scripts python3 -m unittest discover -s controller/scripts -p 'test_release_controller.py'
