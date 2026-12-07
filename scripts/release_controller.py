@@ -265,25 +265,46 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
         evidence, github_token, repo_full_name, expected_hashes)
     return verified
 
+def _is_expected_cloud_build_source_uri(uri, *, source_uri, source_sha, image_tag):
+    """Accept the original archive or Cloud Build's same-bucket staged copy."""
+    value = uri.split("#", 1)[0]
+    if value == source_uri:
+        return True
+    if not value.startswith("gs://") or not image_tag:
+        return False
+    bucket, separator, source_object = source_uri[5:].partition("/")
+    if not separator:
+        return False
+    staged_prefix = f"gs://{bucket}/cloud-build-staging/{source_sha}/{image_tag}/"
+    if not value.startswith(staged_prefix):
+        return False
+    staged_name = value[len(staged_prefix):]
+    return bool(staged_name) and "/" not in staged_name
+
+
 def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                         source_archive_sha256, source_uri):
     if build.get("id") != build_id or build.get("status") != "SUCCESS":
         raise ValueError("Cloud Build ID or success status does not match the candidate")
-    if build.get("substitutions", {}).get("_SOURCE_SHA") != source_sha:
+    substitutions = build.get("substitutions", {})
+    if substitutions.get("_SOURCE_SHA") != source_sha:
         raise ValueError("Cloud Build provenance is not tied to the exact application commit")
-    if build.get("substitutions", {}).get("_SOURCE_ARCHIVE_SHA256") != source_archive_sha256:
+    if substitutions.get("_SOURCE_ARCHIVE_SHA256") != source_archive_sha256:
         raise ValueError("Cloud Build source archive digest differs from the approved source")
+    image_tag = substitutions.get("_IMAGE_TAG")
     storage = (build.get("source", {}).get("storageSource") or
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
     actual_uri = (f"gs://{storage.get('bucket')}/{storage.get('object')}"
                    if storage.get("bucket") and storage.get("object") else "")
-    if actual_uri != source_uri:
+    if not _is_expected_cloud_build_source_uri(
+            actual_uri, source_uri=source_uri, source_sha=source_sha, image_tag=image_tag):
         raise ValueError("Cloud Build ran from a different source archive")
     provenance_hashes = build.get("sourceProvenance", {}).get("fileHashes", {})
     expected_archive_hash = base64.b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii")
     matching_hashes = [
         item for key, hashes in provenance_hashes.items()
-        if key == source_uri or key.startswith(source_uri + "#")
+        if _is_expected_cloud_build_source_uri(
+            key, source_uri=source_uri, source_sha=source_sha, image_tag=image_tag)
         for item in hashes.get("fileHash", [])
     ]
     if not any(item.get("type") == "SHA256" and item.get("value") == expected_archive_hash
@@ -335,7 +356,9 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         substitutions = signed_build.get("substitutions", {})
         dependencies = predicate.get("buildDefinition", {}).get("resolvedDependencies", [])
         source_material_matches = any(
-            (item.get("uri") == source_uri or item.get("uri", "").startswith(source_uri + "#"))
+            _is_expected_cloud_build_source_uri(
+                item.get("uri", ""), source_uri=source_uri, source_sha=source_sha,
+                image_tag=substitutions.get("_IMAGE_TAG"))
             and item.get("digest", {}).get("sha256") == source_archive_sha256
             for item in dependencies
         )
