@@ -9,7 +9,6 @@ import subprocess
 import tarfile
 import tempfile
 import time
-import urllib.parse
 
 from release_controller import schema_check, validate_candidate_manifest, verify_artifact_provenance, verify_build_record
 
@@ -31,6 +30,10 @@ def main():
     image_name = os.environ["IMAGE_NAME"]
     bucket = os.environ["SOURCE_BUCKET"]
     image_uri = f"{region}-docker.pkg.dev/{project}/{repository}/{image_name}"
+    candidate_branch = f"release-candidate/{source_sha[:12]}"
+    remote_branch = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{candidate_branch}"], cwd=repo).strip()
+    if remote_branch:
+        raise SystemExit("a release candidate already exists for this application commit")
     with tempfile.TemporaryDirectory(prefix="clasflo-release-") as td:
         tmp = pathlib.Path(td)
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
@@ -120,19 +123,6 @@ def main():
         candidate_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = candidate_dir / f"{source_sha}.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        run(["git", "config", "user.name", "github-actions[bot]"], cwd=repo)
-        run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=repo)
-        run(["git", "switch", "-c", f"release-candidate/{source_sha[:12]}"], cwd=repo)
-        run(["git", "add", str(manifest_path.relative_to(repo))], cwd=repo)
-        run(["git", "commit", "-m", f"Prepare release candidate {source_sha[:12]}"], cwd=repo)
-        run(["git", "push", "--set-upstream", "origin", f"release-candidate/{source_sha[:12]}"], cwd=repo)
-        title = f"Release candidate {source_sha[:12]}"
-        body = ("Approval of this private candidate authorizes promotion of the exact image digest below. "
-                "The deployment workflow re-verifies the manifest and provenance; it does not rebuild.\n\n"
-                f"Source: `{source_sha}`\nImage: `{image_uri}@{digest}`\nBuild: `{build_id}`")
-        run(["gh", "pr", "create", "--repo", os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"],
-             "--base", "main", "--head", f"release-candidate/{source_sha[:12]}",
-             "--title", title, "--body", body], cwd=repo, env=dict(os.environ, GH_TOKEN=os.environ["GH_TOKEN"]), timeout=60)
         print(json.dumps(manifest, indent=2))
 
 

@@ -10,6 +10,10 @@ from release_controller import (
     schema_check,
     verify_artifact_provenance,
     verify_build_record,
+    verify_human_authorization,
+    verify_freshness,
+    check_emergency_stop,
+    restore_traffic,
 )
 
 
@@ -68,6 +72,47 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_unknown_changes_default_to_medium(self):
         self.assertEqual(path_risk("components/unclassified/Widget.tsx"), "medium")
+
+    def test_human_authorization_accepts_only_exact_authorized_user_merge(self):
+        pr = {
+            "merged_at": "2026-12-06T12:00:00Z",
+            "merged_by": {"type": "User", "id": 279347726},
+            "base": {"ref": "main", "repo": {"full_name": "owner/app"}},
+            "head": {"repo": {"full_name": "owner/app"}},
+            "merge_commit_sha": "f" * 40,
+        }
+        verify_human_authorization(pr, allowed_actor_id="279347726",
+                                   commit_sha="f" * 40, source_sha="a" * 40)
+        for changed, message in (
+            ({"merged_by": {"type": "Bot", "id": 41898282}}, "authorized human"),
+            ({"merged_by": {"type": "User", "id": 1}}, "authorized human"),
+            ({"merge_commit_sha": "e" * 40}, "does not match"),
+            ({"merged_at": None}, "not been merged"),
+            ({"head": {"repo": {"full_name": "attacker/fork"}}}, "head repository"),
+        ):
+            candidate = {**pr, **changed}
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, message):
+                verify_human_authorization(candidate, allowed_actor_id="279347726",
+                                           commit_sha="f" * 40, source_sha="a" * 40)
+
+    def test_stale_candidate_and_emergency_stop_reject(self):
+        verify_freshness("a" * 40, "a" * 40)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            verify_freshness("a" * 40, "b" * 40)
+        check_emergency_stop("false")
+        for value in ("true", "1", "yes"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "emergency stop"):
+                check_emergency_stop(value)
+
+    def test_rollback_restores_prior_traffic_or_leaves_new_service_dark(self):
+        calls = []
+        restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)),
+                        [{"revisionName": "stable-001", "percent": 100}],
+                        "trial", "isolated", "us-east1")
+        self.assertIn("--to-revisions=stable-001=100", calls[-1][0])
+        restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)), [],
+                        "trial", "isolated", "us-east1")
+        self.assertIn("--to-latest=0", calls[-1][0])
 
     def test_no_migration_diff_passes_without_historical_reconciliation(self):
         result = schema_check(self.baseline, self.candidate, self.root)

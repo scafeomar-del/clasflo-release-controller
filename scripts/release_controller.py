@@ -6,6 +6,7 @@ import json
 import pathlib
 import re
 import subprocess
+from datetime import datetime
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -206,5 +207,50 @@ def validate_candidate_manifest(manifest):
     return manifest
 
 
+def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
+    """Accept only the named human's merge of the exact, fresh candidate commit."""
+    if not isinstance(pr, dict) or not pr.get("merged_at"):
+        raise ValueError("candidate has not been merged by a human")
+    merger = pr.get("merged_by") or {}
+    if merger.get("type") != "User" or str(merger.get("id", "")) != str(allowed_actor_id):
+        raise ValueError("candidate merge was not performed by the authorized human")
+    if pr.get("base", {}).get("ref") != "main":
+        raise ValueError("candidate was not merged to main")
+    if pr.get("merge_commit_sha") != commit_sha:
+        raise ValueError("candidate merge commit does not match the promotion event")
+    if pr.get("head", {}).get("repo", {}).get("full_name") != pr.get("base", {}).get("repo", {}).get("full_name"):
+        raise ValueError("candidate PR head repository does not match the private application repository")
+    parents = pr.get("merge_commit_parents")
+    if parents is not None and (len(parents) != 1 or parents[0] != source_sha):
+        raise ValueError("candidate is stale or the merge commit has unexpected parents")
+    merged_at = pr.get("merged_at")
+    try:
+        datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        raise ValueError("candidate has an invalid merge timestamp")
+    return pr
+
+
+def check_emergency_stop(value):
+    if str(value).strip().lower() in {"1", "true", "yes", "on"}:
+        raise ValueError("emergency stop is active; promotion is disabled")
+
+
+def verify_freshness(source_sha, main_first_parent_sha):
+    if source_sha != main_first_parent_sha:
+        raise ValueError("candidate is stale: main advanced after the exact source commit was selected")
+
+
 def load_json(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+
+
+def restore_traffic(run, prior_traffic, service, project, region):
+    routes = ",".join(f"{row['revisionName']}={row.get('percent', 0)}" for row in prior_traffic
+                      if row.get("revisionName"))
+    if routes:
+        run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
+             "--region", region, f"--to-revisions={routes}", "--quiet"], capture=False, timeout=600)
+    else:
+        run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
+             "--region", region, "--to-latest=0", "--quiet"], capture=False, timeout=600)

@@ -12,7 +12,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from release_controller import (schema_check, validate_candidate_manifest,
-                               verify_artifact_provenance, verify_build_record)
+                               verify_artifact_provenance, verify_build_record,
+                               verify_human_authorization, verify_freshness,
+                               check_emergency_stop, restore_traffic)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -23,6 +25,7 @@ def run(args, *, capture=True, timeout=900, env=None):
 
 def main():
     started = time.monotonic()
+    check_emergency_stop(os.environ.get("EMERGENCY_STOP", "false"))
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
     api = f"repos/{repo_name}/commits/{commit}/pulls"
@@ -31,8 +34,6 @@ def main():
     if len(prs) != 1:
         raise SystemExit("promotion commit is not associated with exactly one merged candidate PR")
     pr = prs[0]
-    if pr.get("head", {}).get("repo", {}).get("full_name") != repo_name:
-        raise SystemExit("candidate PR head repository does not match the private application repository")
     changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
     paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
     if len(paths) != 1 or len(changed) != 1:
@@ -40,6 +41,16 @@ def main():
     manifest = json.loads(run(["git", "show", f"{commit}:{paths[0]}"]))
     validate_candidate_manifest(manifest)
     source_sha = manifest["source_sha"]
+    try:
+        verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                                   commit_sha=commit, source_sha=source_sha)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    first_parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
+    try:
+        verify_freshness(source_sha, first_parent)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     if manifest["schema_baseline_sha"] != baseline:
         raise SystemExit("candidate schema baseline differs from the approved isolated baseline")
@@ -90,6 +101,19 @@ def main():
              "--provenance-path", str(provenance_path), "--source-uri", source_uri,
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         service = os.environ["TRIAL_SERVICE"]
+        prior_traffic = []
+        existing = subprocess.run(["gcloud", "run", "services", "describe", service,
+                                   "--project", project, "--region", region, "--format=json"],
+                                  capture_output=True, text=True, timeout=60)
+        if existing.returncode == 0:
+            previous_service = json.loads(existing.stdout)
+            prior_traffic = previous_service.get("status", {}).get("traffic", [])
+            revisions = json.loads(run(["gcloud", "run", "revisions", "list", "--service", service,
+                                        "--project", project, "--region", region, "--format=json"]))
+            for revision in revisions:
+                containers = revision.get("spec", {}).get("containers", [])
+                if any(c.get("image") == image for c in containers):
+                    raise SystemExit("this exact image digest already has a Cloud Run revision")
         deploy = ["gcloud", "run", "deploy", service, "--project", project, "--region", region,
                   "--image", image, "--service-account", os.environ["RUNTIME_SERVICE_ACCOUNT"],
                   "--no-allow-unauthenticated", "--no-traffic", "--tag", "approved-candidate",
@@ -114,8 +138,12 @@ def main():
         with urllib.request.urlopen(request, timeout=30) as response:
             if response.status != 200:
                 raise SystemExit(f"candidate health probe returned HTTP {response.status}")
-        run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
-             "--region", region, "--to-latest=100", "--quiet"], capture=False, timeout=600)
+        try:
+            run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
+                 "--region", region, "--to-latest=100", "--quiet"], capture=False, timeout=600)
+        except Exception:
+            restore_traffic(run, prior_traffic, service, project, region)
+            raise
         merge_time = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
         approval_to_promotion = round((datetime.now(timezone.utc) - merge_time).total_seconds(), 3)
         result = {
@@ -127,9 +155,10 @@ def main():
             "promotion_job_seconds": round(time.monotonic() - started, 3),
             "promoted_at_utc": datetime.now(timezone.utc).isoformat(),
         }
-        comment = "Isolated release promotion succeeded.\n\n```json\n" + json.dumps(result, indent=2) + "\n```"
-        run(["gh", "pr", "comment", str(pr["number"]), "--repo", repo_name, "--body", comment],
-            env=dict(os.environ, GH_TOKEN=os.environ["GH_TOKEN"]), timeout=60)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            pathlib.Path(summary_path).write_text("## Isolated release promotion result\n\n```json\n" +
+                json.dumps(result, indent=2) + "\n```\n", encoding="utf-8")
         print(json.dumps(result, indent=2))
 
 
