@@ -81,7 +81,7 @@ def main():
                 {
                     "name": "gcr.io/cloud-builders/gcloud",
                     "entrypoint": "bash",
-                    "args": ["-ceu", f"echo '{archive_hash}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source"],
+                    "args": ["-ceu", "echo '${_SOURCE_ARCHIVE_SHA256}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source ${_SOURCE_SHA}'"],
                 },
                 {
                     "name": "gcr.io/cloud-builders/docker",
