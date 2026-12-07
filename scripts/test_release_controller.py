@@ -244,13 +244,13 @@ class ReleaseControllerTests(unittest.TestCase):
         payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["recipe"]["arguments"]["name"] = "projects/other/locations/us-east1/builds/build-1"
         with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                        source_uri=SOURCE_URI)
         payload["image_summary"]["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(ValueError, "different image digest"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                        source_uri=SOURCE_URI)
 
