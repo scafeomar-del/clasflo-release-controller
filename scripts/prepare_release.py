@@ -73,21 +73,33 @@ def main():
             "_EXPECTED_PROJECT_ID": os.environ["EXPECTED_SUPABASE_PROJECT_ID"],
         }
         config = {
-            "steps": [{
-                "name": "gcr.io/cloud-builders/docker",
-                "args": ["build", "--build-arg", "NEXT_PUBLIC_SUPABASE_URL=${_SUPABASE_URL}",
-                         "--build-arg", "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${_SUPABASE_KEY}",
-                         "--build-arg", "CLASFLO_EXPECTED_SUPABASE_PROJECT_ID=${_EXPECTED_PROJECT_ID}",
-                         "--build-arg", "NEXT_PUBLIC_CLASFLO_CLOUD_RUN_TEST_ORIGIN=",
-                         "--tag", f"{image_uri}:${{_IMAGE_TAG}}", "."],
-            }],
+            "steps": [
+                {
+                    "name": "gcr.io/cloud-builders/gsutil",
+                    "args": ["cp", source_uri, "/workspace/source.tar.gz"],
+                },
+                {
+                    "name": "gcr.io/cloud-builders/gcloud",
+                    "entrypoint": "bash",
+                    "args": ["-ceu", f"echo '{archive_hash}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source"],
+                },
+                {
+                    "name": "gcr.io/cloud-builders/docker",
+                    "dir": "source",
+                    "args": ["build", "--build-arg", "NEXT_PUBLIC_SUPABASE_URL=${_SUPABASE_URL}",
+                             "--build-arg", "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${_SUPABASE_KEY}",
+                             "--build-arg", "CLASFLO_EXPECTED_SUPABASE_PROJECT_ID=${_EXPECTED_PROJECT_ID}",
+                             "--build-arg", "NEXT_PUBLIC_CLASFLO_CLOUD_RUN_TEST_ORIGIN=",
+                             "--tag", f"{image_uri}:${{_IMAGE_TAG}}", "."],
+                },
+            ],
             "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
             "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY"},
             "substitutions": substitutions,
         }
         config_path = tmp / "cloudbuild.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
-        output = run(["gcloud", "builds", "submit", source_uri, "--project", project,
+        output = run(["gcloud", "builds", "submit", "--no-source", "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", os.environ["BUILD_SERVICE_ACCOUNT"],
                       "--format=json", "--quiet"], timeout=7200)
