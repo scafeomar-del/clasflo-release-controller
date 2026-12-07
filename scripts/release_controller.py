@@ -96,17 +96,22 @@ def candidate_file_sha256(candidate_sha, path, repo_root):
 
 def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
                  github_token=None, repo_full_name=None):
-    changes = migration_changes(baseline_sha, candidate_sha, repo_root)
-    if not changes:
+    try:
+        changes = migration_changes(baseline_sha, candidate_sha, repo_root)
+        if not changes:
+            return {"compatible": True, "baseline_sha": baseline_sha,
+                    "candidate_sha": candidate_sha, "migration_changes": []}
+        verified = verify_schema_evidence(
+            changes, candidate_sha, repo_root, evidence,
+            github_token=github_token, repo_full_name=repo_full_name,
+        )
         return {"compatible": True, "baseline_sha": baseline_sha,
-                "candidate_sha": candidate_sha, "migration_changes": []}
-    verified = verify_schema_evidence(
-        changes, candidate_sha, repo_root, evidence,
-        github_token=github_token, repo_full_name=repo_full_name,
-    )
-    return {"compatible": True, "baseline_sha": baseline_sha,
-            "candidate_sha": candidate_sha, "migration_changes": changes,
-            "verified_migrations": verified}
+                "candidate_sha": candidate_sha, "migration_changes": changes,
+                "verified_migrations": verified}
+    except Exception as exc:
+        import sys
+        print(f"Schema evidence verification failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise
 
 
 def _github_get_json(url, token):
