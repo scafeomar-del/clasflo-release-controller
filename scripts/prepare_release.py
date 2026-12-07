@@ -32,10 +32,9 @@ def main():
     source_sha = os.environ["SOURCE_SHA"]
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     project = os.environ["CLOUD_PROJECT"]
-    project_number = run(["gcloud", "projects", "describe", project,
-                          "--format=value(projectNumber)"]).strip()
+    project_number = os.environ["CLOUD_PROJECT_NUMBER"]
     if not project_number.isdigit():
-        raise SystemExit("Cloud project number could not be verified")
+        raise SystemExit("Cloud project number is invalid")
     region = os.environ["CLOUD_REGION"]
     repository = os.environ["ARTIFACT_REPOSITORY"]
     image_name = os.environ["IMAGE_NAME"]
@@ -141,7 +140,8 @@ def main():
             env=env, timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", f"{image_uri}@{digest}",
              "--provenance-path", str(provenance_path),
-             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
+             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker",
+             "--source-uri", source_uri], timeout=600)
         manifest = {
             "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,
