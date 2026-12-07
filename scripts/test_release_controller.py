@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import subprocess
 import tempfile
@@ -166,6 +167,10 @@ class ReleaseControllerTests(unittest.TestCase):
         build = {
             "id": BUILD_ID,
             "status": "SUCCESS",
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA,
                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
@@ -183,26 +188,25 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
-    def test_source_free_build_record_checks_bucket_uri_and_archive_hash(self):
+    def test_build_record_rejects_missing_or_substituted_archive_hash(self):
         build = {
-            "id": BUILD_ID, "status": "SUCCESS", "sourceProvenance": {},
+            "id": BUILD_ID, "status": "SUCCESS",
+            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
             },
-            "steps": [
-                {"name": "gcr.io/cloud-builders/gsutil",
-                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
-                {"name": "gcr.io/cloud-builders/gcloud",
-                 "args": ["-ceu", f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source {SOURCE_SHA}'"]},
-            ],
             "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
         }
         verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                             source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                             source_uri=SOURCE_URI)
-        build["steps"][0]["args"][1] = "gs://demo-source/substituted.tar.gz"
-        with self.assertRaisesRegex(ValueError, "exact source archive"):
+        build["sourceProvenance"]["fileHashes"][SOURCE_URI + "#1"]["fileHash"][0]["value"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "exact archive SHA-256"):
             verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
@@ -215,21 +219,21 @@ class ReleaseControllerTests(unittest.TestCase):
                 "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
             },
             "provenance_summary": {"provenance": [{
-                "build": {"intotoStatement": {
-                    "slsaProvenance": {
-                        "metadata": {"buildInvocationId": build_uri},
-                        "recipe": {"arguments": {
-                            "name": "projects/123456789/locations/us-east1/builds/build-1",
-                            "substitutions": {
+                "build": {"inTotoSlsaProvenanceV1": {
+                    "predicate": {
+                        "buildDefinition": {
+                            "buildInvocationID": f"https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/{BUILD_ID}",
+                            "externalParameters": {"substitutions": {
                                 "_SOURCE_SHA": SOURCE_SHA,
                                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
-                            },
-                            "steps": [
-                                {"name": "gcr.io/cloud-builders/gsutil",
-                                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
-                                {"name": "gcr.io/cloud-builders/gcloud",
-                                 "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
-                            ],
+                            }},
+                            "resolvedDependencies": [{
+                                "uri": SOURCE_URI + "#1",
+                                "digest": {"sha256": ARCHIVE_SHA},
+                            }],
+                        },
+                        "runDetails": {"builder": {
+                            "id": "https://cloudbuild.googleapis.com/GoogleHostedWorker"
                         }},
                     },
                     "subject": [{"digest": {"sha256": "b" * 64}}],
@@ -241,7 +245,7 @@ class ReleaseControllerTests(unittest.TestCase):
                                    build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                    source_uri=SOURCE_URI)
-        payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["recipe"]["arguments"]["name"] = "projects/other/locations/us-east1/builds/build-1"
+        payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["buildInvocationID"] = "projects/other/locations/us-east1/builds/build-1"
         with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
