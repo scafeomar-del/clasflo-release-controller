@@ -53,6 +53,13 @@ jobs:
           ref: ${{ inputs.controller_sha }}
           path: controller
           persist-credentials: false
+      - name: Checkout current main ref for freshness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          path: main
+          fetch-depth: 1
+          persist-credentials: false
       - name: Verify selected commit and schema baseline
         working-directory: source
         env:
@@ -61,8 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          git fetch origin main
-          test "$SOURCE_SHA" = "$(git rev-parse origin/main)"
+          test "$SOURCE_SHA" = "$(git -C ../main rev-parse HEAD)"
           git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], "."))'
       - name: Run controller security tests
