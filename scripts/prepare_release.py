@@ -52,7 +52,11 @@ def main():
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
         if actual != source_sha:
             raise SystemExit("checkout does not match the exact selected source SHA")
-        source_result = schema_check(baseline, source_sha, repo)
+        evidence = json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None
+        source_result = schema_check(
+            baseline, source_sha, repo, evidence,
+            os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
+        )
         archive_path = tmp / "source.tar.gz"
         archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
                                        check=True, capture_output=True, timeout=120).stdout
