@@ -164,7 +164,8 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                        step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
                        for step in steps)
         checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
-                      any(source_archive_sha256 in arg and source_sha in arg and
+                      any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
+                          (source_sha in arg or "${_SOURCE_SHA}" in arg) and
                           "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
                           for arg in step.get("args", []))
                       for step in steps)
@@ -206,7 +207,8 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                        step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
                        for step in steps)
         checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
-                      any(source_archive_sha256 in arg and source_sha in arg and
+                      any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
+                          (source_sha in arg or "${_SOURCE_SHA}" in arg) and
                           "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
                           for arg in step.get("args", []))
                       for step in steps)
