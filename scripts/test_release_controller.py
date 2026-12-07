@@ -185,7 +185,7 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_source_free_build_record_checks_bucket_uri_and_archive_hash(self):
         build = {
-            "id": BUILD_ID, "status": "SUCCESS",
+            "id": BUILD_ID, "status": "SUCCESS", "sourceProvenance": {},
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
