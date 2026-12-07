@@ -1,0 +1,181 @@
+name: Prepare immutable release candidate
+
+on:
+  workflow_call:
+    inputs:
+      operation: { type: string, required: true }
+      controller_sha: { type: string, required: true }
+      source_sha: { type: string, required: true }
+      schema_baseline_sha: { type: string, required: true }
+      allowed_repository_id: { type: string, required: true }
+      allowed_owner_id: { type: string, required: true }
+      allowed_actor_id: { type: string, required: true }
+      cloud_project: { type: string, required: true }
+      cloud_project_number: { type: string, required: true }
+      cloud_region: { type: string, required: true }
+      artifact_repository: { type: string, required: true }
+      image_name: { type: string, required: true }
+      source_bucket: { type: string, required: true }
+      workload_identity_provider: { type: string, required: true }
+      prepare_service_account: { type: string, required: true }
+      build_service_account: { type: string, required: true }
+      supabase_url: { type: string, required: true }
+      supabase_publishable_key: { type: string, required: true }
+      expected_supabase_project_id: { type: string, required: true }
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+
+concurrency:
+  group: release-preparation-${{ github.repository_id }}-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      github.repository_id == inputs.allowed_repository_id &&
+      github.repository_owner_id == inputs.allowed_owner_id &&
+      github.actor_id == inputs.allowed_actor_id &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact selected application commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout controller source for non-privileged checks
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: scafeomar-del/clasflo-release-controller
+          ref: ${{ inputs.controller_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Verify selected commit and schema baseline
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+          PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], "."))'
+      - name: Run controller security tests
+        run: python3 -m unittest controller/scripts/test_release_controller.py
+      - name: Classify risk and run focused checks
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+        run: |
+          set -euo pipefail
+          RISK=$(PYTHONPATH=../controller/scripts python3 -c 'from release_controller import classify_paths; import os,subprocess; p=subprocess.run(["git","diff","--name-only",os.environ["BASELINE_SHA"],os.environ["SOURCE_SHA"]],check=True,capture_output=True,text=True); print(classify_paths([x for x in p.stdout.splitlines() if x])["risk"])')
+          echo "Risk validation profile: $RISK"
+          ruby scripts/validate-github-actions-workflows.rb
+          if [[ "$RISK" == high ]]; then
+            PYTHONPATH=scripts python3 -m unittest discover -s scripts -p '*release_test.py'
+            PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'production_schema_gate_test.py'
+            PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'classify_production_release_risk_test.py'
+          elif [[ "$RISK" == medium ]]; then
+            npm ci --ignore-scripts
+            npm run test:supabase-public-build-config
+          fi
+
+  build:
+    needs: validate
+    if: >-
+      github.repository_id == inputs.allowed_repository_id &&
+      github.repository_owner_id == inputs.allowed_owner_id &&
+      github.actor_id == inputs.allowed_actor_id &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout the exact selected application commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Verify the immutable reusable workflow claims
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_OWNER_ID: ${{ inputs.allowed_owner_id }}
+          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer $REQUEST_TOKEN" "$REQUEST_URL&audience=https%3A%2F%2Fgithub.com%2F$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          TOKEN="$TOKEN" python3 - <<'PY'
+          import base64, json, os, sys
+          token = os.environ["TOKEN"].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+          expected = {
+              "repository_id": os.environ["EXPECTED_REPOSITORY_ID"],
+              "repository_owner_id": os.environ["EXPECTED_OWNER_ID"],
+              "actor_id": os.environ["EXPECTED_ACTOR_ID"],
+              "ref": "refs/heads/main",
+              "job_workflow_sha": os.environ["EXPECTED_CONTROLLER_SHA"],
+          }
+          if claims.get("event_name") not in {"push", "workflow_dispatch"}:
+              sys.exit("Unexpected GitHub event in OIDC token")
+          workflow = "scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@" + expected["job_workflow_sha"]
+          if claims.get("job_workflow_ref") != workflow:
+              sys.exit("OIDC token does not name the pinned prepare workflow")
+          for name, value in expected.items():
+              if str(claims.get(name, "")) != value:
+                  sys.exit("OIDC token claim mismatch: " + name)
+          PY
+      - name: Checkout the exact pinned controller source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: scafeomar-del/clasflo-release-controller
+          ref: ${{ inputs.controller_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Authenticate as the isolated build submitter only
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.prepare_service_account }}
+          project_id: ${{ inputs.cloud_project }}
+      - name: Install Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Authenticate and prepare the exact artifact
+        working-directory: source
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          CLOUD_PROJECT: ${{ inputs.cloud_project }}
+          CLOUD_PROJECT_NUMBER: ${{ inputs.cloud_project_number }}
+          CLOUD_REGION: ${{ inputs.cloud_region }}
+          ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          SOURCE_BUCKET: ${{ inputs.source_bucket }}
+          BUILD_SERVICE_ACCOUNT: ${{ inputs.build_service_account }}
+          SUPABASE_URL: ${{ inputs.supabase_url }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ inputs.supabase_publishable_key }}
+          EXPECTED_SUPABASE_PROJECT_ID: ${{ inputs.expected_supabase_project_id }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROLLER_DIR: ../controller
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
+        run: python3 ../controller/scripts/prepare_release.py
