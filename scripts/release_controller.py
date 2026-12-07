@@ -188,7 +188,7 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes)
         raise ValueError("migration verification artifact is missing, expired, or substituted")
     request = urllib.request.Request(
         f"{api}/repos/{repo_full_name}/actions/artifacts/{artifact_id}/zip",
-        headers={"Authorization": f"Bearer {token}",
+        headers={"Authorization": f"token {token}",
                  "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"})
     opener = urllib.request.build_opener(_StripAuthorizationRedirect)
