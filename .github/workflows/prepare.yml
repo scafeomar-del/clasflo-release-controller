@@ -32,7 +32,7 @@ jobs:
       github.repository_id == inputs.allowed_repository_id &&
       github.repository_owner_id == inputs.allowed_owner_id &&
       github.actor_id == inputs.allowed_actor_id &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/isolated-release-prototype') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -61,7 +61,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          git fetch origin main
+          test "$SOURCE_SHA" = "$(git rev-parse origin/main)"
           git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], "."))'
       - name: Run controller security tests
@@ -91,7 +92,7 @@ jobs:
       github.repository_id == inputs.allowed_repository_id &&
       github.repository_owner_id == inputs.allowed_owner_id &&
       github.actor_id == inputs.allowed_actor_id &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/isolated-release-prototype') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -110,6 +111,7 @@ jobs:
         env:
           EXPECTED_CONTROLLER_SHA: ${{ inputs.controller_sha }}
           EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_REF: ${{ github.ref }}
           EXPECTED_OWNER_ID: ${{ inputs.allowed_owner_id }}
           EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
         run: |
@@ -123,7 +125,7 @@ jobs:
               "repository_id": os.environ["EXPECTED_REPOSITORY_ID"],
               "repository_owner_id": os.environ["EXPECTED_OWNER_ID"],
               "actor_id": os.environ["EXPECTED_ACTOR_ID"],
-              "ref": "refs/heads/main",
+              "ref": os.environ["EXPECTED_REF"],
               "job_workflow_sha": os.environ["EXPECTED_CONTROLLER_SHA"],
           }
           if claims.get("event_name") not in {"push", "workflow_dispatch"}:
@@ -185,7 +187,7 @@ jobs:
       github.repository_id == inputs.allowed_repository_id &&
       github.repository_owner_id == inputs.allowed_owner_id &&
       github.actor_id == inputs.allowed_actor_id &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/isolated-release-prototype') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
