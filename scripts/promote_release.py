@@ -96,9 +96,9 @@ def main():
             raise SystemExit("source archive no longer matches the candidate manifest")
         build = json.loads(run(["gcloud", "builds", "describe", build_id,
                                 "--project", project, "--region", region, "--format=json"]))
-        verify_build_record(build, build_id=build_id, image_uri=image_uri,
-                            digest=digest, source_sha=source_sha,
-                            source_archive_sha256=archive_hash, source_uri=source_uri)
+        staged_source_uri, staged_source_sha256 = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri, digest=digest,
+            source_sha=source_sha, source_archive_sha256=archive_hash, source_uri=source_uri)
         image = f"{image_uri}@{digest}"
         provenance = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                      image, "--project", project, "--show-provenance", "--format=json"]))
@@ -106,7 +106,8 @@ def main():
                                    build_id=build_id, project_id=project,
                                    project_number=project_number, region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri)
+                                   source_uri=source_uri, staged_source_uri=staged_source_uri,
+                                   staged_source_sha256=staged_source_sha256)
         provenance_path = tmp / "provenance.json"
         provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
         bin_dir = tmp / "bin"
@@ -114,7 +115,7 @@ def main():
         run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],
             env=dict(os.environ, GOBIN=str(bin_dir)), timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", image,
-             "--provenance-path", str(provenance_path), "--source-uri", source_uri,
+             "--provenance-path", str(provenance_path),
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         service = os.environ["TRIAL_SERVICE"]
         prior_traffic = []

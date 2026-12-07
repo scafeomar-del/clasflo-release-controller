@@ -30,6 +30,8 @@ IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
 DIGEST = "sha256:" + "b" * 64
 ARCHIVE_SHA = "c" * 64
 SOURCE_URI = "gs://demo-source/source.tar.gz"
+STAGED_SOURCE_URI = f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/build-source.gz"
+STAGED_SOURCE_SHA = "d" * 64
 BUILD_STEPS = [
     {"name": "gcr.io/cloud-builders/gsutil",
      "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
@@ -247,9 +249,9 @@ class ReleaseControllerTests(unittest.TestCase):
         build = {
             "id": BUILD_ID,
             "status": "SUCCESS",
-            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+            "sourceProvenance": {"fileHashes": {STAGED_SOURCE_URI + "#1": {
                 "fileHash": [{"type": "SHA256",
-                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+                              "value": base64.b64encode(bytes.fromhex(STAGED_SOURCE_SHA)).decode("ascii")}],
             }}},
             "steps": BUILD_STEPS,
             "substitutions": {
@@ -257,12 +259,12 @@ class ReleaseControllerTests(unittest.TestCase):
                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
             },
-            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "source": {"storageSource": {"bucket": "demo-source", "object": STAGED_SOURCE_URI.removeprefix("gs://demo-source/")}},
             "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
         }
-        verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+        self.assertEqual(verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                             source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                            source_uri=SOURCE_URI)
+                            source_uri=SOURCE_URI), (STAGED_SOURCE_URI, STAGED_SOURCE_SHA))
         build["substitutions"]["_SOURCE_SHA"] = "d" * 40
         with self.assertRaisesRegex(ValueError, "exact application commit"):
             verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
@@ -282,7 +284,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 "object": staged_uri.removeprefix("gs://demo-source/"),
             }},
             "sourceProvenance": {"fileHashes": {staged_uri + "#7": {
-                "fileHash": [{"type": "SHA256", "value": archive_hash}],
+                "fileHash": [{"type": "SHA256", "value": base64.b64encode(bytes.fromhex(STAGED_SOURCE_SHA)).decode("ascii")}],
             }}},
             "steps": BUILD_STEPS,
             "substitutions": {
@@ -294,11 +296,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST,
             }]},
         }
-        verify_build_record(
+        self.assertEqual(verify_build_record(
             build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
             source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
             source_uri=SOURCE_URI,
-        )
+        ), (staged_uri, STAGED_SOURCE_SHA))
         build["source"]["storageSource"]["object"] = (
             f"cloud-build-staging/{'d' * 40}/candidate-1/substituted.gz"
         )
@@ -308,6 +310,55 @@ class ReleaseControllerTests(unittest.TestCase):
                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                 source_uri=SOURCE_URI,
             )
+
+    def test_run_40_record_binds_exact_archive_check_to_staged_build_hash(self):
+        source_sha = "e27f93e18c5de23130d760fc0280622b011f662c"
+        archive_sha = "ff6f7b082251b788186172c06b1f4dce356547afccfa8fe256619ea056080d7c"
+        tag = "candidate-e27f93e18c5d-47765146764-2"
+        source_uri = (
+            "gs://clasflo-release-source-673426675328/release-candidates/"
+            f"{source_sha}/{tag}.tar.gz"
+        )
+        staged_uri = (
+            "gs://clasflo-release-source-673426675328/cloud-build-staging/"
+            f"{source_sha}/{tag}/1796630123.642788-affd9a5baac84117970000404a6bb035.gz"
+        )
+        staged_sha = "1" * 64
+        image_uri = "us-east1-docker.pkg.dev/clasflo-live-load-testing/clasflo-candidate/clasflo"
+        digest = "sha256:" + "2" * 64
+        build_id = "9000d365-f951-474d-84cc-651ff834cc93"
+        build = {
+            "id": build_id,
+            "status": "SUCCESS",
+            "source": {"storageSource": {
+                "bucket": "clasflo-release-source-673426675328",
+                "object": staged_uri.removeprefix("gs://clasflo-release-source-673426675328/"),
+            }},
+            "sourceProvenance": {"fileHashes": {staged_uri + "#1": {
+                "fileHash": [{"type": "SHA256", "value": base64.b64encode(bytes.fromhex(staged_sha)).decode("ascii")}],
+            }}},
+            "steps": [
+                {"name": "gcr.io/cloud-builders/gsutil",
+                 "args": ["cp", source_uri, "/workspace/source.tar.gz"]},
+                {"name": "gcr.io/cloud-builders/gcloud", "args": [
+                    "bash -ceu echo '" + archive_sha + " /workspace/source.tar.gz' | sha256sum -c - && "
+                    "mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && "
+                    "echo 'Building exact source " + source_sha + "'",
+                ]},
+            ],
+            "substitutions": {
+                "_SOURCE_SHA": source_sha,
+                "_SOURCE_ARCHIVE_SHA256": archive_sha,
+                "_IMAGE_TAG": tag,
+            },
+            "results": {"images": [{"name": f"{image_uri}:{tag}", "digest": digest}]},
+        }
+        self.assertEqual(
+            verify_build_record(build, build_id=build_id, image_uri=image_uri, digest=digest,
+                                source_sha=source_sha, source_archive_sha256=archive_sha,
+                                source_uri=source_uri),
+            (staged_uri, staged_sha),
+        )
 
     def test_build_record_rejects_missing_or_substituted_archive_hash(self):
         build = {
@@ -324,11 +375,17 @@ class ReleaseControllerTests(unittest.TestCase):
             },
             "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
         }
+        # This fixture also requires the source hash to match the Build record.
+        build["source"]["storageSource"]["object"] = "cloud-build-staging/" + SOURCE_SHA + "/candidate-1/build-source.gz"
+        staged_uri = "gs://demo-source/" + build["source"]["storageSource"]["object"]
+        build["sourceProvenance"]["fileHashes"] = {staged_uri + "#1": {
+            "fileHash": [{"type": "SHA256", "value": base64.b64encode(bytes.fromhex(STAGED_SOURCE_SHA)).decode("ascii")}],
+        }}
         verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                             source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                             source_uri=SOURCE_URI)
-        build["sourceProvenance"]["fileHashes"][SOURCE_URI + "#1"]["fileHash"][0]["value"] = "wrong"
-        with self.assertRaisesRegex(ValueError, "exact archive SHA-256"):
+        build["sourceProvenance"]["fileHashes"][staged_uri + "#1"]["fileHash"][0]["value"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "staged source SHA-256"):
             verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
@@ -350,8 +407,8 @@ class ReleaseControllerTests(unittest.TestCase):
                                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                             }},
                             "resolvedDependencies": [{
-                                "uri": SOURCE_URI + "#1",
-                                "digest": {"sha256": ARCHIVE_SHA},
+                                "uri": STAGED_SOURCE_URI + "#1",
+                                "digest": {"sha256": STAGED_SOURCE_SHA},
                             }],
                         },
                         "runDetails": {"builder": {
@@ -366,20 +423,24 @@ class ReleaseControllerTests(unittest.TestCase):
         verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                    build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                   source_uri=SOURCE_URI)
+                                   source_uri=SOURCE_URI, staged_source_uri=STAGED_SOURCE_URI,
+                                   staged_source_sha256=STAGED_SOURCE_SHA)
         payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["buildInvocationID"] = "projects/other/locations/us-east1/builds/build-1"
         with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                       source_uri=SOURCE_URI)
+                                       source_uri=SOURCE_URI, staged_source_uri=STAGED_SOURCE_URI,
+                                       staged_source_sha256=STAGED_SOURCE_SHA)
         payload["image_summary"]["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(ValueError, "different image digest"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                       source_uri=SOURCE_URI)
+                                       source_uri=SOURCE_URI, staged_source_uri=STAGED_SOURCE_URI,
+                                       staged_source_sha256=STAGED_SOURCE_SHA)
 
 
 if __name__ == "__main__":
     unittest.main()
+

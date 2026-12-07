@@ -127,9 +127,10 @@ def main():
         if not row or not row.get("digest"):
             raise SystemExit("successful build did not report an immutable image digest")
         digest = row["digest"]
-        verify_build_record(build, build_id=build_id, image_uri=image_uri, digest=digest,
-                            source_sha=source_sha, source_archive_sha256=archive_hash,
-                            source_uri=source_uri)
+        staged_source_uri, staged_source_sha256 = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri, digest=digest,
+            source_sha=source_sha, source_archive_sha256=archive_hash,
+            source_uri=source_uri)
         describe = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                   f"{image_uri}@{digest}", "--project", project,
                                   "--show-provenance", "--format=json"]))
@@ -139,7 +140,8 @@ def main():
                                    build_id=build_id, project_id=project, project_number=project_number,
                                    region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri)
+                                   source_uri=source_uri, staged_source_uri=staged_source_uri,
+                                   staged_source_sha256=staged_source_sha256)
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         env = dict(os.environ, GOBIN=str(bin_dir))
@@ -147,8 +149,7 @@ def main():
             env=env, timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", f"{image_uri}@{digest}",
              "--provenance-path", str(provenance_path),
-             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker",
-             "--source-uri", source_uri], timeout=600)
+             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         manifest = {
             "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,

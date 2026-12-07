@@ -300,16 +300,28 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
             actual_uri, source_uri=source_uri, source_sha=source_sha, image_tag=image_tag):
         raise ValueError("Cloud Build ran from a different source archive")
     provenance_hashes = build.get("sourceProvenance", {}).get("fileHashes", {})
-    expected_archive_hash = base64.b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii")
+    # Cloud Build stages the submitted source/config into a new gzip object. Its
+    # sourceProvenance hash therefore identifies that staged build context, not
+    # the application archive copied by step 0. Bind the signed provenance to
+    # the staged object here; the build steps below independently verify the
+    # exact application archive SHA-256 before extraction.
     matching_hashes = [
         item for key, hashes in provenance_hashes.items()
-        if _is_expected_cloud_build_source_uri(
-            key, source_uri=source_uri, source_sha=source_sha, image_tag=image_tag)
+        if key.split("#", 1)[0] == actual_uri
         for item in hashes.get("fileHash", [])
     ]
-    if not any(item.get("type") == "SHA256" and item.get("value") == expected_archive_hash
-               for item in matching_hashes):
-        raise ValueError("Cloud Build source provenance does not match the exact archive SHA-256")
+    staged_hashes = set()
+    for item in matching_hashes:
+        if item.get("type") != "SHA256":
+            continue
+        try:
+            raw_hash = base64.b64decode(item.get("value", ""), validate=True)
+        except (ValueError, TypeError):
+            continue
+        if len(raw_hash) == 32:
+            staged_hashes.add(raw_hash.hex())
+    if len(staged_hashes) != 1:
+        raise ValueError("Cloud Build staged source SHA-256 is missing or ambiguous")
     steps = build.get("steps", [])
     download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
                    step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
@@ -327,10 +339,12 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                   if item.get("name") == expected_name and item.get("digest") == digest), None)
     if match is None:
         raise ValueError("Cloud Build result does not contain the exact Artifact Registry digest")
+    return actual_uri, next(iter(staged_hashes))
 
 
 def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
-                               source_sha, source_archive_sha256, source_uri):
+                               source_sha, source_archive_sha256, source_uri,
+                               staged_source_uri, staged_source_sha256):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -356,10 +370,8 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         substitutions = signed_build.get("substitutions", {})
         dependencies = predicate.get("buildDefinition", {}).get("resolvedDependencies", [])
         source_material_matches = any(
-            _is_expected_cloud_build_source_uri(
-                item.get("uri", ""), source_uri=source_uri, source_sha=source_sha,
-                image_tag=substitutions.get("_IMAGE_TAG"))
-            and item.get("digest", {}).get("sha256") == source_archive_sha256
+            item.get("uri", "").split("#", 1)[0] == staged_source_uri
+            and item.get("digest", {}).get("sha256") == staged_source_sha256
             for item in dependencies
         )
         source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
@@ -447,3 +459,4 @@ def restore_traffic(run, prior_traffic, service, project, region):
     else:
         run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
              "--region", region, "--to-latest=0", "--quiet"], capture=False, timeout=600)
+
