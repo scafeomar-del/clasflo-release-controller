@@ -216,11 +216,9 @@ class ReleaseControllerTests(unittest.TestCase):
                 "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
             },
             "provenance_summary": {"provenance": [{
-                "build": {"inTotoSlsaProvenanceV1": {
-                    "predicate": {
-                        "runDetails": {"metadata": {"invocationId": build_uri}},
-                    },
+                "build": {"intotoStatement": {
                     "slsaProvenance": {
+                        "metadata": {"buildInvocationId": build_uri},
                         "recipe": {"arguments": {
                             "substitutions": {
                                 "_SOURCE_SHA": SOURCE_SHA,
