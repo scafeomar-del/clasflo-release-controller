@@ -183,6 +183,30 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
+    def test_source_free_build_record_checks_bucket_uri_and_archive_hash(self):
+        build = {
+            "id": BUILD_ID, "status": "SUCCESS",
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "steps": [
+                {"name": "gcr.io/cloud-builders/gsutil",
+                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
+                {"name": "gcr.io/cloud-builders/gcloud",
+                 "args": ["-ceu", f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source {SOURCE_SHA}'"]},
+            ],
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                            source_uri=SOURCE_URI)
+        build["steps"][0]["args"][1] = "gs://demo-source/substituted.tar.gz"
+        with self.assertRaisesRegex(ValueError, "exact source archive"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
     def test_artifact_provenance_must_bind_cloud_build_id_and_digest(self):
         build_uri = ("https://cloudbuild.googleapis.com/v1/projects/demo/"
                      "locations/us-east1/builds/build-1")
@@ -196,17 +220,35 @@ class ReleaseControllerTests(unittest.TestCase):
                     "predicate": {
                         "runDetails": {"metadata": {"invocationId": build_uri}},
                     },
+                    "slsaProvenance": {
+                        "recipe": {"arguments": {
+                            "substitutions": {
+                                "_SOURCE_SHA": SOURCE_SHA,
+                                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                            },
+                            "steps": [
+                                {"name": "gcr.io/cloud-builders/gsutil",
+                                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
+                                {"name": "gcr.io/cloud-builders/gcloud",
+                                 "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
+                            ],
+                        }},
+                    },
                     "subject": [{"digest": {"sha256": "b" * 64}}],
                 }},
                 "envelope": {"payload": "signed", "signatures": [{"sig": "signed"}]},
             }]},
         }
         verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                   build_id=BUILD_ID, project_id="demo", region="us-east1")
+                                   build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                   source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                   source_uri=SOURCE_URI)
         payload["image_summary"]["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(ValueError, "different image digest"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", region="us-east1")
+                                       build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                       source_uri=SOURCE_URI)
 
 
 if __name__ == "__main__":
