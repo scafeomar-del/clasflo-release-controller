@@ -8,6 +8,7 @@ on:
       allowed_owner_id: { type: string, required: true }
       allowed_actor_id: { type: string, required: true }
       cloud_project: { type: string, required: true }
+      cloud_project_number: { type: string, required: true }
       cloud_region: { type: string, required: true }
       workload_identity_provider: { type: string, required: true }
       promote_service_account: { type: string, required: true }
@@ -89,6 +90,7 @@ jobs:
         working-directory: source
         env:
           CLOUD_PROJECT: ${{ inputs.cloud_project }}
+          CLOUD_PROJECT_NUMBER: ${{ inputs.cloud_project_number }}
           CLOUD_REGION: ${{ inputs.cloud_region }}
           TRIAL_SERVICE: ${{ inputs.trial_service }}
           RUNTIME_SERVICE_ACCOUNT: ${{ inputs.runtime_service_account }}
@@ -101,5 +103,6 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
           ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+          CONTROLLER_SHA: ${{ inputs.controller_sha }}
           EMERGENCY_STOP: ${{ inputs.emergency_stop }}
         run: python3 ../controller/scripts/promote_release.py
