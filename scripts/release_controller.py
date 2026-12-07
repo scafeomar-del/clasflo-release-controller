@@ -241,6 +241,13 @@ def verify_freshness(source_sha, main_first_parent_sha):
         raise ValueError("candidate is stale: main advanced after the exact source commit was selected")
 
 
+def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, image):
+    if existing_branch:
+        raise ValueError("a release candidate already exists for this application commit")
+    if image in existing_image_revisions:
+        raise ValueError("this exact image digest already has a Cloud Run revision")
+
+
 def load_json(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 

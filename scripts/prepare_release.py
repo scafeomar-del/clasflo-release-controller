@@ -10,7 +10,9 @@ import tarfile
 import tempfile
 import time
 
-from release_controller import schema_check, validate_candidate_manifest, verify_artifact_provenance, verify_build_record
+from release_controller import (schema_check, validate_candidate_manifest,
+                                verify_artifact_provenance, verify_build_record,
+                                reject_duplicate_candidate)
 
 
 def run(args, *, cwd=None, capture=True, timeout=3600, env=None):
@@ -32,8 +34,11 @@ def main():
     image_uri = f"{region}-docker.pkg.dev/{project}/{repository}/{image_name}"
     candidate_branch = f"release-candidate/{source_sha[:12]}"
     remote_branch = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{candidate_branch}"], cwd=repo).strip()
-    if remote_branch:
-        raise SystemExit("a release candidate already exists for this application commit")
+    try:
+        reject_duplicate_candidate(existing_branch=bool(remote_branch),
+                                   existing_image_revisions=(), image="")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     with tempfile.TemporaryDirectory(prefix="clasflo-release-") as td:
         tmp = pathlib.Path(td)
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()

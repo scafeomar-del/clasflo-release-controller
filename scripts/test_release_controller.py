@@ -14,6 +14,7 @@ from release_controller import (
     verify_freshness,
     check_emergency_stop,
     restore_traffic,
+    reject_duplicate_candidate,
 )
 
 
@@ -113,6 +114,17 @@ class ReleaseControllerTests(unittest.TestCase):
         restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)), [],
                         "trial", "isolated", "us-east1")
         self.assertIn("--to-latest=0", calls[-1][0])
+
+    def test_duplicate_candidate_branch_or_image_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "candidate already exists"):
+            reject_duplicate_candidate(existing_branch=True,
+                                       existing_image_revisions=(), image="unused")
+        with self.assertRaisesRegex(ValueError, "exact image digest"):
+            reject_duplicate_candidate(existing_branch=False,
+                                       existing_image_revisions={IMAGE_URI + "@" + DIGEST},
+                                       image=IMAGE_URI + "@" + DIGEST)
+        reject_duplicate_candidate(existing_branch=False,
+                                   existing_image_revisions=(), image=IMAGE_URI + "@" + DIGEST)
 
     def test_no_migration_diff_passes_without_historical_reconciliation(self):
         result = schema_check(self.baseline, self.candidate, self.root)

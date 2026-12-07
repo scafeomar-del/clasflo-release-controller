@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from release_controller import (schema_check, validate_candidate_manifest,
                                verify_artifact_provenance, verify_build_record,
                                verify_human_authorization, verify_freshness,
-                               check_emergency_stop, restore_traffic)
+                               check_emergency_stop, restore_traffic,
+                               reject_duplicate_candidate)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -110,10 +111,14 @@ def main():
             prior_traffic = previous_service.get("status", {}).get("traffic", [])
             revisions = json.loads(run(["gcloud", "run", "revisions", "list", "--service", service,
                                         "--project", project, "--region", region, "--format=json"]))
-            for revision in revisions:
-                containers = revision.get("spec", {}).get("containers", [])
-                if any(c.get("image") == image for c in containers):
-                    raise SystemExit("this exact image digest already has a Cloud Run revision")
+            existing_images = {container.get("image") for revision in revisions
+                               for container in revision.get("spec", {}).get("containers", [])}
+            try:
+                reject_duplicate_candidate(existing_branch=False,
+                                           existing_image_revisions=existing_images,
+                                           image=image)
+            except ValueError as exc:
+                raise SystemExit(str(exc))
         deploy = ["gcloud", "run", "deploy", service, "--project", project, "--region", region,
                   "--image", image, "--service-account", os.environ["RUNTIME_SERVICE_ACCOUNT"],
                   "--no-allow-unauthenticated", "--no-traffic", "--tag", "approved-candidate",

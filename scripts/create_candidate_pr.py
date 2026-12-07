@@ -6,7 +6,7 @@ import os
 import pathlib
 import subprocess
 
-from release_controller import validate_candidate_manifest
+from release_controller import validate_candidate_manifest, reject_duplicate_candidate
 
 
 def run(args, *, cwd, env=None):
@@ -24,8 +24,11 @@ def main():
         raise SystemExit("prepared manifest does not match the selected application commit")
     branch = f"release-candidate/{source_sha[:12]}"
     existing = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=repo)
-    if existing:
-        raise SystemExit("a release candidate already exists for this application commit")
+    try:
+        reject_duplicate_candidate(existing_branch=bool(existing),
+                                   existing_image_revisions=(), image="")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     target = repo / ".release" / "candidates" / f"{source_sha}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
