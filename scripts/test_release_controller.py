@@ -167,7 +167,7 @@ class ReleaseControllerTests(unittest.TestCase):
         artifact_buffer = io.BytesIO()
         with zipfile.ZipFile(artifact_buffer, "w") as archive:
             archive.writestr("migration-verification.txt",
-                             f"Applied candidate SQL: {sql_hash}\\n")
+                             f"Applied candidate SQL: {sql_hash}\n")
         artifact_bytes = artifact_buffer.getvalue()
         artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
