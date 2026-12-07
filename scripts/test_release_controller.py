@@ -219,7 +219,7 @@ class ReleaseControllerTests(unittest.TestCase):
                     "slsaProvenance": {
                         "metadata": {"buildInvocationId": build_uri},
                         "recipe": {"arguments": {
-                            "name": "projects/demo/locations/us-east1/builds/build-1",
+                            "name": "projects/123456789/locations/us-east1/builds/build-1",
                             "substitutions": {
                                 "_SOURCE_SHA": SOURCE_SHA,
                                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
@@ -238,7 +238,7 @@ class ReleaseControllerTests(unittest.TestCase):
             }]},
         }
         verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                   build_id=BUILD_ID, project_id="demo", region="us-east1",
+                                   build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                    source_uri=SOURCE_URI)
         payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["recipe"]["arguments"]["name"] = "projects/other/locations/us-east1/builds/build-1"
