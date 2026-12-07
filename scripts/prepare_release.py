@@ -57,7 +57,8 @@ def main():
         tag = f"candidate-{source_sha[:12]}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
         object_name = f"release-candidates/{source_sha}/{tag}.tar.gz"
         source_uri = f"gs://{bucket}/{object_name}"
-        run(["gcloud", "storage", "cp", str(archive_path), source_uri])
+        run(["gcloud", "storage", "cp", "--if-generation-match=0",
+             str(archive_path), source_uri], capture=False)
         substitutions = {
             "_IMAGE_TAG": tag,
             "_SOURCE_SHA": source_sha,
