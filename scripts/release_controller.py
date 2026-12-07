@@ -39,7 +39,7 @@ def run_git(repo_root, *args):
 def path_risk(path):
     value = path.lower()
     name = pathlib.PurePosixPath(path).name.lower()
-    if path.startswith(HIGH_PREFIXES) or name in HIGH_NAMES:
+    if path.startswith(HIGH_PREFIXES) or name in {value.lower() for value in HIGH_NAMES}:
         return "high"
     if any(token in value for token in HIGH_TOKENS):
         return "high"
