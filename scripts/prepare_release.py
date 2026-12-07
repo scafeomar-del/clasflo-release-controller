@@ -97,7 +97,8 @@ def main():
                 },
             ],
             "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
-            "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY"},
+            "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY",
+                        "sourceProvenanceHash": ["SHA256"]},
             "substitutions": substitutions,
         }
         config_path = tmp / "cloudbuild.json"
@@ -105,7 +106,7 @@ def main():
         build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
         if not build_service_account.startswith("projects/"):
             build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        output = run(["gcloud", "builds", "submit", "--no-source", "--project", project,
+        output = run(["gcloud", "builds", "submit", source_uri, "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", build_service_account,
                       "--format=json", "--quiet"], timeout=7200)
