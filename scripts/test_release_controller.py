@@ -269,6 +269,46 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
+    def test_cloud_build_record_accepts_only_the_exact_staged_archive_copy(self):
+        staged_uri = (
+            f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/"
+            "1796624021.120472-build-copy.gz"
+        )
+        archive_hash = base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")
+        build = {
+            "id": BUILD_ID, "status": "SUCCESS",
+            "source": {"storageSource": {
+                "bucket": "demo-source",
+                "object": staged_uri.removeprefix("gs://demo-source/"),
+            }},
+            "sourceProvenance": {"fileHashes": {staged_uri + "#7": {
+                "fileHash": [{"type": "SHA256", "value": archive_hash}],
+            }}},
+            "steps": BUILD_STEPS,
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA,
+                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "results": {"images": [{
+                "name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST,
+            }]},
+        }
+        verify_build_record(
+            build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI,
+        )
+        build["source"]["storageSource"]["object"] = (
+            f"cloud-build-staging/{'d' * 40}/candidate-1/substituted.gz"
+        )
+        with self.assertRaisesRegex(ValueError, "different source archive"):
+            verify_build_record(
+                build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                source_uri=SOURCE_URI,
+            )
+
     def test_build_record_rejects_missing_or_substituted_archive_hash(self):
         build = {
             "id": BUILD_ID, "status": "SUCCESS",
