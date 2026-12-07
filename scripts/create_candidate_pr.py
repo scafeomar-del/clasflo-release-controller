@@ -37,16 +37,16 @@ def main():
     promoter_path = repo / ".github" / "workflows" / "promote-release-candidate.yml"
     promoter = promoter_path.read_text(encoding="utf-8")
     use_pins = re.findall(
-        r"clasflo-release-controller/\\.github/workflows/promote\\.yml@([0-9a-f]{40})",
+        r"clasflo-release-controller/\.github/workflows/promote\.yml@([0-9a-f]{40})",
         promoter,
     )
-    input_pins = re.findall(r"^\\s+controller_sha: ([0-9a-f]{40})$", promoter, re.MULTILINE)
+    input_pins = re.findall(r"^\s+controller_sha: ([0-9a-f]{40})$", promoter, re.MULTILINE)
     if len(use_pins) != 1 or len(input_pins) != 1 or use_pins[0] != input_pins[0]:
         raise SystemExit("existing promote workflow has an unexpected controller pin")
     controller_sha = manifest["controller_sha"]
     promoter = promoter.replace(use_pins[0], controller_sha)
-    cloud_project_line = "      cloud_project: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project }}\\n"
-    project_number_line = "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\\n"
+    cloud_project_line = "      cloud_project: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project }}\n"
+    project_number_line = "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n"
     if project_number_line not in promoter:
         if cloud_project_line not in promoter:
             raise SystemExit("promote workflow cloud project input is missing")
