@@ -155,8 +155,21 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
     storage = (build.get("source", {}).get("storageSource") or
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
     actual_uri = f"gs://{storage.get('bucket', '')}/{storage.get('object', '')}"
-    if actual_uri != source_uri:
-        raise ValueError("Cloud Build ran from a different source archive")
+    if actual_uri:
+        if actual_uri != source_uri:
+            raise ValueError("Cloud Build ran from a different source archive")
+    else:
+        steps = build.get("steps", [])
+        download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
+                       step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
+                       for step in steps)
+        checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
+                      any(source_archive_sha256 in arg and source_sha in arg and
+                          "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
+                          for arg in step.get("args", []))
+                      for step in steps)
+        if not download or not checked:
+            raise ValueError("Cloud Build did not download and verify the exact source archive")
     expected_name = f"{image_uri}:{build.get('substitutions', {}).get('_IMAGE_TAG')}"
     match = next((item for item in build.get("results", {}).get("images", [])
                   if item.get("name") == expected_name and item.get("digest") == digest), None)
@@ -164,7 +177,8 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
         raise ValueError("Cloud Build result does not contain the exact Artifact Registry digest")
 
 
-def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, region):
+def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, region,
+                               source_sha, source_archive_sha256, source_uri):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -184,7 +198,23 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         subject_matches = any(row.get("digest", {}).get("sha256") == digest.removeprefix("sha256:")
                               for row in subject)
         envelope = record.get("envelope", {})
-        if invocation == build_uri and subject_matches and envelope.get("payload") and envelope.get("signatures"):
+        signed_build = (statement.get("slsaProvenance", {}).get("recipe", {}).get("arguments") or
+                        predicate.get("buildDefinition", {}).get("externalParameters") or {})
+        substitutions = signed_build.get("substitutions", {})
+        steps = signed_build.get("steps", [])
+        download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
+                       step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
+                       for step in steps)
+        checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
+                      any(source_archive_sha256 in arg and source_sha in arg and
+                          "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
+                          for arg in step.get("args", []))
+                      for step in steps)
+        source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
+                          substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
+                          download and checked)
+        if (invocation == build_uri and subject_matches and source_matches and
+                envelope.get("payload") and envelope.get("signatures")):
             return record
     raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
 
