@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Small, fail-closed helpers shared by the reusable release workflows."""
 
+import base64
 import hashlib
+import io
 import json
 import pathlib
 import re
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from datetime import datetime
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -90,97 +96,255 @@ def candidate_file_sha256(candidate_sha, path, repo_root):
     return hashlib.sha256(blob).hexdigest()
 
 
-def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None):
-    changes = migration_changes(baseline_sha, candidate_sha, repo_root)
-    if not changes:
+def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
+                 github_token=None, repo_full_name=None):
+    try:
+        changes = migration_changes(baseline_sha, candidate_sha, repo_root)
+        if not changes:
+            return {"compatible": True, "baseline_sha": baseline_sha,
+                    "candidate_sha": candidate_sha, "migration_changes": []}
+        verified = verify_schema_evidence(
+            changes, candidate_sha, repo_root, evidence,
+            github_token=github_token, repo_full_name=repo_full_name,
+        )
         return {"compatible": True, "baseline_sha": baseline_sha,
-                "candidate_sha": candidate_sha, "migration_changes": []}
-    raise ValueError(
-        "schema changes require an independently authenticated migration evidence provider; "
-        "this prototype supports no-schema candidates only"
-    )
+                "candidate_sha": candidate_sha, "migration_changes": changes,
+                "verified_migrations": verified}
+    except Exception as exc:
+        import sys
+        print(f"Schema evidence verification failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise
 
 
-def verify_schema_evidence(changes, candidate_sha, repo_root, evidence):
+def _github_get_json(url, token):
+    request = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
+        path = urllib.parse.urlsplit(exc.geturl()).path
+        raise ValueError(f"GitHub migration evidence request failed: HTTP {exc.code} from {host}{path}") from exc
+
+
+class _StripAuthorizationRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        redirected = super().redirect_request(request, fp, code, message, headers, new_url)
+        old_host = urllib.parse.urlsplit(request.full_url).hostname
+        new_host = urllib.parse.urlsplit(new_url).hostname
+        if redirected is not None and old_host != new_host:
+            for key in list(redirected.headers):
+                if key.lower() == "authorization":
+                    redirected.remove_header(key)
+            for key in list(redirected.unredirected_hdrs):
+                if key.lower() == "authorization":
+                    redirected.remove_header(key)
+        return redirected
+
+
+def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes):
+    if not token or not repo_full_name or "/" not in repo_full_name:
+        raise ValueError("schema evidence cannot be authenticated without read-only GitHub access")
+    verification = evidence.get("verification")
+    if not isinstance(verification, dict):
+        raise ValueError("schema evidence is missing its focused GitHub verification run")
+    run_id = verification.get("run_id")
+    artifact_id = verification.get("artifact_id")
+    run_head_sha = verification.get("head_sha")
+    artifact_digest = verification.get("artifact_digest")
+    if (not isinstance(run_id, int) or not isinstance(artifact_id, int)
+            or not SHA_RE.fullmatch(run_head_sha or "")
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest or "")):
+        raise ValueError("schema evidence has invalid run or artifact identifiers")
+    api = "https://api.github.com"
+    run = _github_get_json(
+        f"{api}/repos/{repo_full_name}/actions/runs/{run_id}", token)
+    expected = {
+        "id": run_id, "head_sha": run_head_sha, "status": "completed",
+        "conclusion": "success", "run_attempt": verification.get("run_attempt"),
+        "event": verification.get("event"),
+        "workflow_id": verification.get("workflow_id"),
+        "path": verification.get("workflow_path"),
+    }
+    for key, value in expected.items():
+        if value is None or run.get(key) != value:
+            raise ValueError(f"migration verification run does not match: {key}")
+    repository_id = str(run.get("repository", {}).get("id", ""))
+    actor_id = str(run.get("actor", {}).get("id", ""))
+    if repository_id != str(verification.get("repository_id")):
+        raise ValueError("migration verification run came from a different repository")
+    if actor_id != str(verification.get("actor_id")):
+        raise ValueError("migration verification run came from an unexpected actor")
+    artifacts = _github_get_json(
+        f"{api}/repos/{repo_full_name}/actions/runs/{run_id}/artifacts?per_page=100",
+        token).get("artifacts", [])
+    artifact = next((row for row in artifacts if row.get("id") == artifact_id), None)
+    if (not artifact or artifact.get("expired") is not False
+            or artifact.get("digest") != artifact_digest
+            or artifact.get("name") != verification.get("artifact_name")):
+        raise ValueError("migration verification artifact is missing, expired, or substituted")
+    request = urllib.request.Request(
+        f"{api}/repos/{repo_full_name}/actions/artifacts/{artifact_id}/zip",
+        headers={"Authorization": f"token {token}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"})
+    opener = urllib.request.build_opener(_StripAuthorizationRedirect)
+    try:
+        with opener.open(request, timeout=60) as response:
+            archive_bytes = response.read()
+    except urllib.error.HTTPError as exc:
+        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
+        raise ValueError(f"migration evidence artifact download failed: HTTP {exc.code} from {host}") from exc
+    if "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != artifact_digest:
+        raise ValueError("migration verification artifact digest does not match GitHub")
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+            reports = [name for name in archive.namelist()
+                       if name.endswith("/migration-verification.txt")
+                       or name == "migration-verification.txt"]
+            if len(reports) != 1:
+                raise ValueError("focused verification artifact has no unique migration report")
+            report = archive.read(reports[0]).decode("utf-8")
+    except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
+        raise ValueError("focused verification artifact is invalid") from exc
+    reported_hashes = re.findall(
+        r"^Applied candidate SQL: ([0-9a-f]{64})$", report, flags=re.MULTILINE)
+    if sorted(reported_hashes) != sorted(expected_hashes):
+        raise ValueError("focused migration report hashes differ from the exact candidate commit")
+
+
+def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
+                           github_token=None, repo_full_name=None):
     if not isinstance(evidence, dict) or evidence.get("independent_verification") is not True:
         raise ValueError("schema changes need independently verified migration evidence")
+    if evidence.get("candidate_sha") != candidate_sha:
+        raise ValueError("schema evidence candidate commit differs from the exact selected commit")
     records = evidence.get("verified_migrations")
-    history = evidence.get("production_history")
-    if not isinstance(records, list) or not isinstance(history, list):
-        raise ValueError("schema evidence is missing exact migration history or source records")
-    history_keys = {(row.get("version"), row.get("name")) for row in history
-                    if isinstance(row, dict)}
+    if not isinstance(records, list):
+        raise ValueError("schema evidence is missing exact candidate migration records")
     by_path = {}
     for row in records:
         if not isinstance(row, dict):
             raise ValueError("schema evidence has a malformed source record")
         path = row.get("path")
-        identity = (row.get("version"), row.get("name"))
         digest = row.get("sha256")
         if path in by_path or not isinstance(path, str):
             raise ValueError("schema evidence has a duplicate or invalid source path")
+        if row.get("source_commit") != candidate_sha:
+            raise ValueError("schema evidence source commit differs from the approved candidate")
         if not SHA_RE.fullmatch(row.get("source_commit", "")):
             raise ValueError("schema evidence does not pin an exact source commit")
-        if row["source_commit"] != candidate_sha:
-            raise ValueError("schema evidence source commit differs from the approved candidate")
         if not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
             raise ValueError("schema evidence has an invalid source hash")
-        if identity not in history_keys:
-            raise ValueError("schema source mapping is not present in verified production history")
-        by_path[path] = (identity, digest)
+        by_path[path] = (row.get("version"), row.get("name"), digest)
     verified = []
+    expected_hashes = []
     for change in changes:
-        if change["status"] not in {"A", "M"}:
-            raise ValueError("deleted or renamed migrations cannot be reconciled automatically")
+        if change["status"] != "A":
+            raise ValueError("only new migration files may use focused schema evidence")
         row = by_path.get(change["path"])
         if row is None:
             raise ValueError(f"migration lacks independently verified mapping: {change['path']}")
-        identity, expected_digest = row
+        version, name, expected_digest = row
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql",
+                             change["path"])
+        if not match or version != match.group(1) or name != match.group(2):
+            raise ValueError("schema evidence migration identity does not match its exact path")
         actual_digest = candidate_file_sha256(candidate_sha, change["path"], repo_root)
         if actual_digest != expected_digest:
             raise ValueError(f"candidate migration hash differs from verified source: {change['path']}")
-        verified.append({"path": change["path"], "version": identity[0],
-                         "name": identity[1], "sha256": actual_digest})
+        expected_hashes.append(actual_digest)
+        verified.append({"path": change["path"], "version": version,
+                         "name": name, "sha256": actual_digest})
+    if len(by_path) != len(changes):
+        raise ValueError("schema evidence includes migrations outside this exact candidate")
+    _verify_migration_test_run(
+        evidence, github_token, repo_full_name, expected_hashes)
     return verified
+
+def _is_expected_cloud_build_source_uri(uri, *, source_uri, source_sha, image_tag):
+    """Accept the original archive or Cloud Build's same-bucket staged copy."""
+    value = uri.split("#", 1)[0]
+    if value == source_uri:
+        return True
+    if not value.startswith("gs://") or not image_tag:
+        return False
+    bucket, separator, source_object = source_uri[5:].partition("/")
+    if not separator:
+        return False
+    staged_prefix = f"gs://{bucket}/cloud-build-staging/{source_sha}/{image_tag}/"
+    if not value.startswith(staged_prefix):
+        return False
+    staged_name = value[len(staged_prefix):]
+    return bool(staged_name) and "/" not in staged_name
 
 
 def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                         source_archive_sha256, source_uri):
     if build.get("id") != build_id or build.get("status") != "SUCCESS":
         raise ValueError("Cloud Build ID or success status does not match the candidate")
-    if build.get("substitutions", {}).get("_SOURCE_SHA") != source_sha:
+    substitutions = build.get("substitutions", {})
+    if substitutions.get("_SOURCE_SHA") != source_sha:
         raise ValueError("Cloud Build provenance is not tied to the exact application commit")
-    if build.get("substitutions", {}).get("_SOURCE_ARCHIVE_SHA256") != source_archive_sha256:
+    if substitutions.get("_SOURCE_ARCHIVE_SHA256") != source_archive_sha256:
         raise ValueError("Cloud Build source archive digest differs from the approved source")
+    image_tag = substitutions.get("_IMAGE_TAG")
     storage = (build.get("source", {}).get("storageSource") or
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
     actual_uri = (f"gs://{storage.get('bucket')}/{storage.get('object')}"
                    if storage.get("bucket") and storage.get("object") else "")
-    if actual_uri:
-        if actual_uri != source_uri:
-            raise ValueError("Cloud Build ran from a different source archive")
-    else:
-        steps = build.get("steps", [])
-        download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
-                       step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
-                       for step in steps)
-        checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
-                      any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
-                          (source_sha in arg or "${_SOURCE_SHA}" in arg) and
-                          "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
-                          for arg in step.get("args", []))
-                      for step in steps)
-        if not download or not checked:
-            raise ValueError("Cloud Build did not download and verify the exact source archive")
+    if not _is_expected_cloud_build_source_uri(
+            actual_uri, source_uri=source_uri, source_sha=source_sha, image_tag=image_tag):
+        raise ValueError("Cloud Build ran from a different source archive")
+    provenance_hashes = build.get("sourceProvenance", {}).get("fileHashes", {})
+    # Cloud Build stages the submitted source/config into a new gzip object. Its
+    # sourceProvenance hash therefore identifies that staged build context, not
+    # the application archive copied by step 0. Bind the signed provenance to
+    # the staged object here; the build steps below independently verify the
+    # exact application archive SHA-256 before extraction.
+    matching_hashes = [
+        item for key, hashes in provenance_hashes.items()
+        if key.split("#", 1)[0] == actual_uri
+        for item in hashes.get("fileHash", [])
+    ]
+    staged_hashes = set()
+    for item in matching_hashes:
+        if item.get("type") != "SHA256":
+            continue
+        try:
+            raw_hash = base64.b64decode(item.get("value", ""), validate=True)
+        except (ValueError, TypeError):
+            continue
+        if len(raw_hash) == 32:
+            staged_hashes.add(raw_hash.hex())
+    if len(staged_hashes) != 1:
+        raise ValueError("Cloud Build staged source SHA-256 is missing or ambiguous")
+    steps = build.get("steps", [])
+    download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
+                   step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
+                   for step in steps)
+    checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
+                  any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
+                      (source_sha in arg or "${_SOURCE_SHA}" in arg) and
+                      "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
+                      for arg in step.get("args", []))
+                  for step in steps)
+    if not download or not checked:
+        raise ValueError("Cloud Build did not verify the exact source archive before building")
     expected_name = f"{image_uri}:{build.get('substitutions', {}).get('_IMAGE_TAG')}"
     match = next((item for item in build.get("results", {}).get("images", [])
                   if item.get("name") == expected_name and item.get("digest") == digest), None)
     if match is None:
         raise ValueError("Cloud Build result does not contain the exact Artifact Registry digest")
+    return actual_uri, next(iter(staged_hashes))
 
 
 def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
-                               source_sha, source_archive_sha256, source_uri):
+                               source_sha, source_archive_sha256, source_uri,
+                               staged_source_uri, staged_source_sha256):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -204,19 +368,15 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         signed_build = (statement.get("slsaProvenance", {}).get("recipe", {}).get("arguments") or
                         predicate.get("buildDefinition", {}).get("externalParameters") or {})
         substitutions = signed_build.get("substitutions", {})
-        steps = signed_build.get("steps", [])
-        download = any(step.get("name") == "gcr.io/cloud-builders/gsutil" and
-                       step.get("args") == ["cp", source_uri, "/workspace/source.tar.gz"]
-                       for step in steps)
-        checked = any(step.get("name") == "gcr.io/cloud-builders/gcloud" and
-                      any((source_archive_sha256 in arg or "${_SOURCE_ARCHIVE_SHA256}" in arg) and
-                          (source_sha in arg or "${_SOURCE_SHA}" in arg) and
-                          "sha256sum -c -" in arg and "tar -xzf /workspace/source.tar.gz" in arg
-                          for arg in step.get("args", []))
-                      for step in steps)
+        dependencies = predicate.get("buildDefinition", {}).get("resolvedDependencies", [])
+        source_material_matches = any(
+            item.get("uri", "").split("#", 1)[0] == staged_source_uri
+            and item.get("digest", {}).get("sha256") == staged_source_sha256
+            for item in dependencies
+        )
         source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
                           substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
-                          download and checked)
+                          source_material_matches)
         resource_name = signed_build.get("name", "")
         invocation_matches = (invocation == build_uri or
                               (invocation == build_id and resource_name ==
@@ -299,3 +459,4 @@ def restore_traffic(run, prior_traffic, service, project, region):
     else:
         run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
              "--region", region, "--to-latest=0", "--quiet"], capture=False, timeout=600)
+

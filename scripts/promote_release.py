@@ -37,10 +37,19 @@ def main():
     pr = prs[0]
     changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
     paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
-    if len(paths) != 1 or len(changed) != 1:
-        raise SystemExit("promotion commit must contain exactly one candidate manifest")
+    promoter_path = ".github/workflows/promote-release-candidate.yml"
+    if len(paths) != 1 or set(changed) not in ({paths[0]}, {paths[0], promoter_path}):
+        raise SystemExit("promotion commit must contain one candidate manifest and only the pinned promotion workflow")
     manifest = json.loads(run(["git", "show", f"{commit}:{paths[0]}"]))
     validate_candidate_manifest(manifest)
+    controller_sha = os.environ["CONTROLLER_SHA"]
+    if manifest.get("controller_sha") != controller_sha:
+        raise SystemExit("candidate manifest controller revision differs from the approved promoter")
+    promoter = run(["git", "show", f"{commit}:{promoter_path}"])
+    if f"promote.yml@{controller_sha}" not in promoter or f"controller_sha: {controller_sha}" not in promoter:
+        raise SystemExit("candidate promotion workflow does not pin the approved controller")
+    if "cloud_project_number:" not in promoter:
+        raise SystemExit("candidate promotion workflow does not pass the project number")
     source_sha = manifest["source_sha"]
     try:
         verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
@@ -70,6 +79,9 @@ def main():
     digest = manifest["image_digest"]
     build_id = manifest["build_id"]
     project = os.environ["CLOUD_PROJECT"]
+    project_number = os.environ["CLOUD_PROJECT_NUMBER"]
+    if not project_number.isdigit():
+        raise SystemExit("Cloud project number is invalid")
     region = os.environ["CLOUD_REGION"]
     if not image_uri.startswith(f"{region}-docker.pkg.dev/{project}/{os.environ['ARTIFACT_REPOSITORY']}/"):
         raise SystemExit("candidate image is outside the isolated Artifact Registry")
@@ -84,14 +96,18 @@ def main():
             raise SystemExit("source archive no longer matches the candidate manifest")
         build = json.loads(run(["gcloud", "builds", "describe", build_id,
                                 "--project", project, "--region", region, "--format=json"]))
-        verify_build_record(build, build_id=build_id, image_uri=image_uri,
-                            digest=digest, source_sha=source_sha,
-                            source_archive_sha256=archive_hash, source_uri=source_uri)
+        staged_source_uri, staged_source_sha256 = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri, digest=digest,
+            source_sha=source_sha, source_archive_sha256=archive_hash, source_uri=source_uri)
         image = f"{image_uri}@{digest}"
         provenance = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                      image, "--project", project, "--show-provenance", "--format=json"]))
         verify_artifact_provenance(provenance, image_uri=image_uri, digest=digest,
-                                   build_id=build_id, project_id=project, region=region)
+                                   build_id=build_id, project_id=project,
+                                   project_number=project_number, region=region,
+                                   source_sha=source_sha, source_archive_sha256=archive_hash,
+                                   source_uri=source_uri, staged_source_uri=staged_source_uri,
+                                   staged_source_sha256=staged_source_sha256)
         provenance_path = tmp / "provenance.json"
         provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
         bin_dir = tmp / "bin"
@@ -99,7 +115,7 @@ def main():
         run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],
             env=dict(os.environ, GOBIN=str(bin_dir)), timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", image,
-             "--provenance-path", str(provenance_path), "--source-uri", source_uri,
+             "--provenance-path", str(provenance_path),
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         service = os.environ["TRIAL_SERVICE"]
         prior_traffic = []

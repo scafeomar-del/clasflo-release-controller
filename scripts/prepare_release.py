@@ -32,10 +32,9 @@ def main():
     source_sha = os.environ["SOURCE_SHA"]
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     project = os.environ["CLOUD_PROJECT"]
-    project_number = run(["gcloud", "projects", "describe", project,
-                          "--format=value(projectNumber)"]).strip()
+    project_number = os.environ["CLOUD_PROJECT_NUMBER"]
     if not project_number.isdigit():
-        raise SystemExit("Cloud project number could not be verified")
+        raise SystemExit("Cloud project number is invalid")
     region = os.environ["CLOUD_REGION"]
     repository = os.environ["ARTIFACT_REPOSITORY"]
     image_name = os.environ["IMAGE_NAME"]
@@ -53,7 +52,11 @@ def main():
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
         if actual != source_sha:
             raise SystemExit("checkout does not match the exact selected source SHA")
-        source_result = schema_check(baseline, source_sha, repo)
+        evidence = json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None
+        source_result = schema_check(
+            baseline, source_sha, repo, evidence,
+            os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
+        )
         archive_path = tmp / "source.tar.gz"
         archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
                                        check=True, capture_output=True, timeout=120).stdout
@@ -98,7 +101,8 @@ def main():
                 },
             ],
             "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
-            "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY"},
+            "options": {"requestedVerifyOption": "VERIFIED", "logging": "CLOUD_LOGGING_ONLY",
+                        "sourceProvenanceHash": ["SHA256"]},
             "substitutions": substitutions,
         }
         config_path = tmp / "cloudbuild.json"
@@ -106,9 +110,11 @@ def main():
         build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
         if not build_service_account.startswith("projects/"):
             build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        output = run(["gcloud", "builds", "submit", "--no-source", "--project", project,
+        output = run(["gcloud", "builds", "submit", source_uri, "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", build_service_account,
+                      "--gcs-source-staging-dir",
+                      f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
                       "--format=json", "--quiet"], timeout=7200)
         submit = json.loads(output)
         build_id = submit.get("id")
@@ -121,9 +127,10 @@ def main():
         if not row or not row.get("digest"):
             raise SystemExit("successful build did not report an immutable image digest")
         digest = row["digest"]
-        verify_build_record(build, build_id=build_id, image_uri=image_uri, digest=digest,
-                            source_sha=source_sha, source_archive_sha256=archive_hash,
-                            source_uri=source_uri)
+        staged_source_uri, staged_source_sha256 = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri, digest=digest,
+            source_sha=source_sha, source_archive_sha256=archive_hash,
+            source_uri=source_uri)
         describe = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                   f"{image_uri}@{digest}", "--project", project,
                                   "--show-provenance", "--format=json"]))
@@ -133,7 +140,8 @@ def main():
                                    build_id=build_id, project_id=project, project_number=project_number,
                                    region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri)
+                                   source_uri=source_uri, staged_source_uri=staged_source_uri,
+                                   staged_source_sha256=staged_source_sha256)
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         env = dict(os.environ, GOBIN=str(bin_dir))
