@@ -126,14 +126,16 @@ def main():
         provenance_path = tmp / "provenance.json"
         provenance_path.write_text(json.dumps(describe), encoding="utf-8")
         verify_artifact_provenance(describe, image_uri=image_uri, digest=digest,
-                                   build_id=build_id, project_id=project, region=region)
+                                   build_id=build_id, project_id=project, region=region,
+                                   source_sha=source_sha, source_archive_sha256=archive_hash,
+                                   source_uri=source_uri)
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         env = dict(os.environ, GOBIN=str(bin_dir))
         run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],
             env=env, timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", f"{image_uri}@{digest}",
-             "--provenance-path", str(provenance_path), "--source-uri", source_uri,
+             "--provenance-path", str(provenance_path),
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         manifest = {
             "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
