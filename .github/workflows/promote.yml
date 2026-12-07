@@ -15,11 +15,6 @@ on:
       trial_service: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
       artifact_repository: { type: string, required: true }
-    permissions:
-      contents: read
-      pull-requests: write
-      id-token: write
-
 concurrency:
   group: release-promotion-${{ github.repository_id }}-${{ inputs.trial_service }}
   cancel-in-progress: false
