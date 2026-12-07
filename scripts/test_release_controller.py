@@ -198,7 +198,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "name": "focused-migrations-77",
         }]}
         with patch("release_controller._github_get_json",
-                   side_effect=[run, artifacts]), \\
+                   side_effect=[run, artifacts]), \
              patch("release_controller.urllib.request.urlopen") as download:
             download.return_value.__enter__.return_value.read.return_value = artifact_bytes
             result = schema_check(self.baseline, candidate, self.root, evidence,
