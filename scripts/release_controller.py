@@ -154,7 +154,8 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
         raise ValueError("Cloud Build source archive digest differs from the approved source")
     storage = (build.get("source", {}).get("storageSource") or
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
-    actual_uri = f"gs://{storage.get('bucket', '')}/{storage.get('object', '')}"
+    actual_uri = (f"gs://{storage.get('bucket')}/{storage.get('object')}"
+                   if storage.get("bucket") and storage.get("object") else "")
     if actual_uri:
         if actual_uri != source_uri:
             raise ValueError("Cloud Build ran from a different source archive")
