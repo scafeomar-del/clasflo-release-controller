@@ -133,7 +133,9 @@ def _github_get_json(url, token):
 class _StripAuthorizationRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
         redirected = super().redirect_request(request, fp, code, message, headers, new_url)
-        if redirected is not None:
+        old_host = urllib.parse.urlsplit(request.full_url).hostname
+        new_host = urllib.parse.urlsplit(new_url).hostname
+        if redirected is not None and old_host != new_host:
             for key in list(redirected.headers):
                 if key.lower() == "authorization":
                     redirected.remove_header(key)
