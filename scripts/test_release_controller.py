@@ -52,6 +52,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "components/security/theme.scss",
             ".github/workflows/fonts.woff2",
             "app/api/identity/theme.css",
+            "public/fonts/Dockerfile",
         ):
             with self.subTest(path=path):
                 self.assertEqual(path_risk(path), "high")
