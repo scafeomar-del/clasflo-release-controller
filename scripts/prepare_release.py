@@ -32,6 +32,10 @@ def main():
     source_sha = os.environ["SOURCE_SHA"]
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     project = os.environ["CLOUD_PROJECT"]
+    project_number = run(["gcloud", "projects", "describe", project,
+                          "--format=value(projectNumber)"]).strip()
+    if not project_number.isdigit():
+        raise SystemExit("Cloud project number could not be verified")
     region = os.environ["CLOUD_REGION"]
     repository = os.environ["ARTIFACT_REPOSITORY"]
     image_name = os.environ["IMAGE_NAME"]
@@ -126,7 +130,8 @@ def main():
         provenance_path = tmp / "provenance.json"
         provenance_path.write_text(json.dumps(describe), encoding="utf-8")
         verify_artifact_provenance(describe, image_uri=image_uri, digest=digest,
-                                   build_id=build_id, project_id=project, region=region,
+                                   build_id=build_id, project_id=project, project_number=project_number,
+                                   region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
                                    source_uri=source_uri)
         bin_dir = tmp / "bin"
