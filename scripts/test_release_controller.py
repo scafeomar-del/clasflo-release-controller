@@ -199,8 +199,8 @@ class ReleaseControllerTests(unittest.TestCase):
         }]}
         with patch("release_controller._github_get_json",
                    side_effect=[run, artifacts]), \
-             patch("release_controller.urllib.request.urlopen") as download:
-            download.return_value.__enter__.return_value.read.return_value = artifact_bytes
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
             result = schema_check(self.baseline, candidate, self.root, evidence,
                                   "read-token", "owner/repo")
         self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
