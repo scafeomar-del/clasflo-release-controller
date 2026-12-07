@@ -22,11 +22,6 @@ on:
       supabase_url: { type: string, required: true }
       supabase_publishable_key: { type: string, required: true }
       expected_supabase_project_id: { type: string, required: true }
-    permissions:
-      contents: write
-      pull-requests: write
-      id-token: write
-
 concurrency:
   group: release-preparation-${{ github.repository_id }}-${{ inputs.source_sha }}
   cancel-in-progress: false
@@ -66,8 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], "."))'
       - name: Run controller security tests
         run: python3 -m unittest controller/scripts/test_release_controller.py
