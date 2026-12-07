@@ -27,6 +27,12 @@ IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
 DIGEST = "sha256:" + "b" * 64
 ARCHIVE_SHA = "c" * 64
 SOURCE_URI = "gs://demo-source/source.tar.gz"
+BUILD_STEPS = [
+    {"name": "gcr.io/cloud-builders/gsutil",
+     "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
+    {"name": "gcr.io/cloud-builders/gcloud",
+     "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
+]
 
 
 class ReleaseControllerTests(unittest.TestCase):
@@ -171,6 +177,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 "fileHash": [{"type": "SHA256",
                               "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
             }}},
+            "steps": BUILD_STEPS,
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA,
                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
@@ -196,6 +203,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 "fileHash": [{"type": "SHA256",
                               "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
             }}},
+            "steps": BUILD_STEPS,
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
