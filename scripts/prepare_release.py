@@ -110,7 +110,7 @@ def main():
         build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
         if not build_service_account.startswith("projects/"):
             build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        output = run(["gcloud", "builds", "submit", source_uri, "--project", project,
+        output = run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
                       "--region", region, "--config", str(config_path),
                       "--service-account", build_service_account,
                       "--gcs-source-staging-dir",
