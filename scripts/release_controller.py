@@ -8,6 +8,8 @@ import json
 import pathlib
 import re
 import subprocess
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime
@@ -119,8 +121,26 @@ def _github_get_json(url, token):
         url, headers={"Authorization": f"Bearer {token}",
                       "Accept": "application/vnd.github+json",
                       "X-GitHub-Api-Version": "2022-11-28"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read())
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
+        path = urllib.parse.urlsplit(exc.geturl()).path
+        raise ValueError(f"GitHub migration evidence request failed: HTTP {exc.code} from {host}{path}") from exc
+
+
+class _StripAuthorizationRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        redirected = super().redirect_request(request, fp, code, message, headers, new_url)
+        if redirected is not None:
+            for key in list(redirected.headers):
+                if key.lower() == "authorization":
+                    redirected.remove_header(key)
+            for key in list(redirected.unredirected_hdrs):
+                if key.lower() == "authorization":
+                    redirected.remove_header(key)
+        return redirected
 
 
 def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes):
@@ -169,8 +189,13 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes)
         headers={"Authorization": f"Bearer {token}",
                  "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        archive_bytes = response.read()
+    opener = urllib.request.build_opener(_StripAuthorizationRedirect)
+    try:
+        with opener.open(request, timeout=60) as response:
+            archive_bytes = response.read()
+    except urllib.error.HTTPError as exc:
+        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
+        raise ValueError(f"migration evidence artifact download failed: HTTP {exc.code} from {host}") from exc
     if "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != artifact_digest:
         raise ValueError("migration verification artifact digest does not match GitHub")
     try:
