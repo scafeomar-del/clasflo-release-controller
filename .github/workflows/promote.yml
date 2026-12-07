@@ -13,7 +13,6 @@ on:
       promote_service_account: { type: string, required: true }
       runtime_service_account: { type: string, required: true }
       trial_service: { type: string, required: true }
-      baseline_image: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
       artifact_repository: { type: string, required: true }
     permissions:
@@ -98,7 +97,6 @@ jobs:
           TRIAL_SERVICE: ${{ inputs.trial_service }}
           RUNTIME_SERVICE_ACCOUNT: ${{ inputs.runtime_service_account }}
           PROMOTE_SERVICE_ACCOUNT: ${{ inputs.promote_service_account }}
-          BASELINE_IMAGE: ${{ inputs.baseline_image }}
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
           ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository }}
           GH_TOKEN: ${{ github.token }}
