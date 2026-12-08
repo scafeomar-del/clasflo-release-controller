@@ -1,7 +1,11 @@
+import base64
 import hashlib
+import io
 import subprocess
+import zipfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from release_controller import (
@@ -16,6 +20,7 @@ from release_controller import (
     restore_traffic,
     reject_duplicate_candidate,
 )
+from prepare_release import cloud_build_options
 
 
 MIGRATION = "supabase/migrations/20990101000000_trial.sql"
@@ -26,9 +31,20 @@ IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
 DIGEST = "sha256:" + "b" * 64
 ARCHIVE_SHA = "c" * 64
 SOURCE_URI = "gs://demo-source/source.tar.gz"
+BUILD_STEPS = [
+    {"name": "gcr.io/cloud-builders/gsutil",
+     "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
+    {"name": "gcr.io/cloud-builders/gcloud",
+     "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
+]
 
 
 class ReleaseControllerTests(unittest.TestCase):
+    def test_cloud_build_requests_sha256_source_provenance(self):
+        options = cloud_build_options()
+        self.assertEqual(options["sourceProvenanceHash"], ["SHA256"])
+        self.assertEqual(options["requestedVerifyOption"], "VERIFIED")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -141,7 +157,7 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an ancestor"):
             schema_check(unrelated, self.candidate, self.root)
 
-    def test_migration_source_hash_comes_from_candidate_commit(self):
+    def test_migration_source_hash_comes_from_candidate_commit_and_verified_run(self):
         path = self.root / MIGRATION
         path.parent.mkdir(parents=True)
         path.write_bytes(SQL)
@@ -149,23 +165,99 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("commit", "-m", "add migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
         path.write_bytes(b"uncommitted bytes")
-        with self.assertRaisesRegex(ValueError, "independently authenticated"):
+        with self.assertRaisesRegex(ValueError, "independently verified"):
             schema_check(self.baseline, candidate, self.root)
+
+        verification_sha = "d" * 40
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt",
+                             f"Applied candidate SQL: {sql_hash}\n")
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
             "independent_verification": True,
-            "production_history": [{"version": "20990101", "name": "trial"}],
+            "candidate_sha": candidate,
             "verified_migrations": [{
-                "version": "20990101", "name": "trial", "path": MIGRATION,
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": verification_sha, "run_attempt": 1,
+                "event": "push", "workflow_id": 88,
+                "workflow_path": ".github/workflows/focused-migration.yml",
+                "repository_id": 100, "actor_id": 200,
+                "artifact_id": 99, "artifact_name": "focused-migrations-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run = {
+            "id": 77, "head_sha": verification_sha, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "push",
+            "workflow_id": 88,
+            "path": ".github/workflows/focused-migration.yml",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        artifacts = {"artifacts": [{
+            "id": 99, "expired": False, "digest": artifact_digest,
+            "name": "focused-migrations-77",
+        }]}
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, artifacts]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            result = schema_check(self.baseline, candidate, self.root, evidence,
+                                  "read-token", "owner/repo")
+        self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
+        self.assertEqual(result["candidate_sha"], candidate)
+
+    def test_schema_evidence_rejects_failed_or_substituted_run_and_artifact(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "exact selected commit"):
+            schema_check(self.baseline, candidate, self.root, {
+                "independent_verification": True,
+                "candidate_sha": "e" * 40,
+            })
+        evidence = {
+            "independent_verification": True, "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": hashlib.sha256(SQL).hexdigest(),
             }],
+            "verification": {
+                "run_id": 77, "head_sha": "d" * 40, "run_attempt": 1,
+                "event": "push", "workflow_id": 88, "workflow_path": ".github/workflows/focused-migration.yml",
+                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
+                "artifact_name": "focused-migrations-77",
+                "artifact_digest": "sha256:" + "f" * 64,
+            },
         }
-        with self.assertRaisesRegex(ValueError, "independently authenticated"):
-            schema_check(self.baseline, candidate, self.root, evidence)
+        failed_run = {
+            "id": 77, "head_sha": "d" * 40, "status": "completed",
+            "conclusion": "failure", "run_attempt": 1, "event": "push",
+            "workflow_id": 88, "path": ".github/workflows/focused-migration.yml",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        with patch("release_controller._github_get_json", return_value=failed_run):
+            with self.assertRaisesRegex(ValueError, "conclusion"):
+                schema_check(self.baseline, candidate, self.root, evidence,
+                             "read-token", "owner/repo")
 
     def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
         build = {
             "id": BUILD_ID,
             "status": "SUCCESS",
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
+            "steps": BUILD_STEPS,
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA,
                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
@@ -183,26 +275,26 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
-    def test_source_free_build_record_checks_bucket_uri_and_archive_hash(self):
+    def test_build_record_rejects_missing_or_substituted_archive_hash(self):
         build = {
-            "id": BUILD_ID, "status": "SUCCESS", "sourceProvenance": {},
+            "id": BUILD_ID, "status": "SUCCESS",
+            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
+            "steps": BUILD_STEPS,
             "substitutions": {
                 "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
             },
-            "steps": [
-                {"name": "gcr.io/cloud-builders/gsutil",
-                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
-                {"name": "gcr.io/cloud-builders/gcloud",
-                 "args": ["-ceu", f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source {SOURCE_SHA}'"]},
-            ],
             "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
         }
         verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                             source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                             source_uri=SOURCE_URI)
-        build["steps"][0]["args"][1] = "gs://demo-source/substituted.tar.gz"
-        with self.assertRaisesRegex(ValueError, "exact source archive"):
+        build["sourceProvenance"]["fileHashes"][SOURCE_URI + "#1"]["fileHash"][0]["value"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "exact archive SHA-256"):
             verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
@@ -215,21 +307,21 @@ class ReleaseControllerTests(unittest.TestCase):
                 "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
             },
             "provenance_summary": {"provenance": [{
-                "build": {"intotoStatement": {
-                    "slsaProvenance": {
-                        "metadata": {"buildInvocationId": build_uri},
-                        "recipe": {"arguments": {
-                            "name": "projects/123456789/locations/us-east1/builds/build-1",
-                            "substitutions": {
+                "build": {"inTotoSlsaProvenanceV1": {
+                    "predicate": {
+                        "buildDefinition": {
+                            "buildInvocationID": f"https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/{BUILD_ID}",
+                            "externalParameters": {"substitutions": {
                                 "_SOURCE_SHA": SOURCE_SHA,
                                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
-                            },
-                            "steps": [
-                                {"name": "gcr.io/cloud-builders/gsutil",
-                                 "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
-                                {"name": "gcr.io/cloud-builders/gcloud",
-                                 "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
-                            ],
+                            }},
+                            "resolvedDependencies": [{
+                                "uri": SOURCE_URI + "#1",
+                                "digest": {"sha256": ARCHIVE_SHA},
+                            }],
+                        },
+                        "runDetails": {"builder": {
+                            "id": "https://cloudbuild.googleapis.com/GoogleHostedWorker"
                         }},
                     },
                     "subject": [{"digest": {"sha256": "b" * 64}}],
@@ -241,7 +333,7 @@ class ReleaseControllerTests(unittest.TestCase):
                                    build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                    source_uri=SOURCE_URI)
-        payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["recipe"]["arguments"]["name"] = "projects/other/locations/us-east1/builds/build-1"
+        payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["buildInvocationID"] = "projects/other/locations/us-east1/builds/build-1"
         with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
