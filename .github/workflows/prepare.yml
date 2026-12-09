@@ -163,6 +163,8 @@ jobs:
           project_id: ${{ inputs.cloud_project }}
       - name: Install Google Cloud CLI
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+        with:
+          install_components: beta
       - name: Authenticate and prepare the exact artifact
         working-directory: source
         env:
