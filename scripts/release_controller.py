@@ -392,19 +392,48 @@ def select_build_record(builds, *, source_sha, source_archive_sha256,
 def validate_candidate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise ValueError("release candidate manifest is not an object")
+    allowed_fields = {
+        "format", "source_sha", "schema_baseline_sha", "schema", "source_uri",
+        "source_archive_sha256", "image_uri", "image_digest", "build_id",
+        "controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
+    }
+    if set(manifest) != allowed_fields:
+        raise ValueError("candidate manifest fields do not match the immutable release metadata schema")
+    if manifest.get("format") != "clasflo-release-candidate/v1":
+        raise ValueError("candidate manifest format is unsupported")
     if not SHA_RE.fullmatch(manifest.get("source_sha", "")):
         raise ValueError("candidate manifest has no full application source SHA")
     if not SHA_RE.fullmatch(manifest.get("schema_baseline_sha", "")):
         raise ValueError("candidate manifest has no full schema baseline SHA")
+    if not SHA_RE.fullmatch(manifest.get("controller_sha", "")):
+        raise ValueError("candidate manifest has no full controller SHA")
     if not HEX_RE.fullmatch(manifest.get("source_archive_sha256", "")):
         raise ValueError("candidate manifest has no source archive hash")
     if not DIGEST_RE.fullmatch(manifest.get("image_digest", "")):
         raise ValueError("candidate manifest has no immutable image digest")
     if not manifest.get("build_id") or not manifest.get("image_uri"):
         raise ValueError("candidate manifest has no Cloud Build or image identity")
+    if not isinstance(manifest.get("source_uri"), str) or not manifest["source_uri"].startswith("gs://"):
+        raise ValueError("candidate manifest has no source archive URI")
     if manifest.get("provenance_verified") is not True:
         raise ValueError("candidate manifest provenance was not verified")
+    schema = manifest.get("schema")
+    if (not isinstance(schema, dict) or
+            set(schema) != {"baseline_sha", "candidate_sha", "compatible", "migration_changes"} or
+            schema.get("compatible") is not True or
+            schema.get("candidate_sha") != manifest["source_sha"] or
+            schema.get("baseline_sha") != manifest["schema_baseline_sha"] or
+            schema.get("migration_changes") != []):
+        raise ValueError("candidate manifest schema evidence does not match the exact compatible source")
     return manifest
+
+
+def validate_candidate_pr_paths(paths, source_sha):
+    """Require a metadata-only PR with exactly one manifest for the selected source."""
+    expected = f".release/candidates/{source_sha}.json"
+    if paths != [expected]:
+        raise ValueError("candidate PR must contain only the exact immutable release manifest")
+    return expected
 
 
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):

@@ -6,13 +6,38 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 
 from release_controller import validate_candidate_manifest, reject_duplicate_candidate
 
 
+SECRET_PATTERNS = (
+    (re.compile(r"(?i)(https?://)[^/@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(x-access-token:)[^@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED]"),
+)
+
+
+def sanitize_diagnostic(value):
+    text = str(value or "")
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()[:1000]
+
+
 def run(args, *, cwd, env=None):
-    return subprocess.run(args, cwd=cwd, check=True, capture_output=True,
-                          text=True, timeout=90, env=env).stdout.strip()
+    try:
+        return subprocess.run(args, cwd=cwd, check=True, capture_output=True,
+                              text=True, timeout=90, env=env).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        if args[:2] == ["git", "push"]:
+            diagnostic = sanitize_diagnostic(exc.stderr)
+            print(f"Git push failed (exit {exc.returncode}): {diagnostic or 'no stderr returned'}",
+                  file=sys.stderr)
+            raise SystemExit("candidate branch push failed") from None
+        raise
 
 
 def main():
@@ -23,6 +48,10 @@ def main():
     validate_candidate_manifest(manifest)
     if manifest["source_sha"] != source_sha:
         raise SystemExit("prepared manifest does not match the selected application commit")
+    remote_main = run(["git", "ls-remote", "--heads", "origin", "refs/heads/main"], cwd=repo)
+    main_sha = remote_main.split()[0] if remote_main else ""
+    if main_sha != source_sha:
+        raise SystemExit("candidate source is stale because main advanced after preparation")
     branch = f"release-candidate/{source_sha[:12]}"
     existing = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=repo)
     try:
@@ -34,6 +63,7 @@ def main():
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
+    # Promotion authority is fixed on main. A candidate may carry release metadata only.
     promoter_path = repo / ".github" / "workflows" / "promote-release-candidate.yml"
     promoter = promoter_path.read_text(encoding="utf-8")
     use_pins = re.findall(
@@ -44,19 +74,16 @@ def main():
     if len(use_pins) != 1 or len(input_pins) != 1 or use_pins[0] != input_pins[0]:
         raise SystemExit("existing promote workflow has an unexpected controller pin")
     controller_sha = manifest["controller_sha"]
-    promoter = promoter.replace(use_pins[0], controller_sha)
-    cloud_project_line = "      cloud_project: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project }}\n"
     project_number_line = "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n"
+    if use_pins[0] != controller_sha:
+        raise SystemExit("fixed promote workflow does not pin the manifest controller revision")
     if project_number_line not in promoter:
-        if cloud_project_line not in promoter:
-            raise SystemExit("promote workflow cloud project input is missing")
-        promoter = promoter.replace(cloud_project_line, cloud_project_line + project_number_line)
-    promoter_path.write_text(promoter, encoding="utf-8")
+        raise SystemExit("fixed promote workflow is missing its configured project number input")
 
     run(["git", "config", "user.name", "github-actions[bot]"], cwd=repo)
     run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=repo)
     run(["git", "switch", "-c", branch], cwd=repo)
-    run(["git", "add", str(target.relative_to(repo)), str(promoter_path.relative_to(repo))], cwd=repo)
+    run(["git", "add", str(target.relative_to(repo))], cwd=repo)
     run(["git", "commit", "-m", f"Prepare release candidate {source_sha[:12]}"], cwd=repo)
     run(["git", "push", "--set-upstream", "origin", branch], cwd=repo)
     body = ("This candidate requires an explicit human merge to authorize promotion. "

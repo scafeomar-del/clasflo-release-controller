@@ -1,10 +1,15 @@
 import base64
 import hashlib
 import io
+import json
+import os
+import stat
 import subprocess
 import zipfile
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from unittest.mock import patch
 from pathlib import Path
 
@@ -20,8 +25,11 @@ from release_controller import (
     check_emergency_stop,
     restore_traffic,
     reject_duplicate_candidate,
+    validate_candidate_manifest,
+    validate_candidate_pr_paths,
 )
 from prepare_release import cloud_build_options
+from create_candidate_pr import run as candidate_run
 
 
 MIGRATION = "supabase/migrations/20990101000000_trial.sql"
@@ -41,6 +49,125 @@ BUILD_STEPS = [
 
 
 class ReleaseControllerTests(unittest.TestCase):
+    def test_candidate_manifest_is_strict_release_metadata(self):
+        manifest = {
+            "format": "clasflo-release-candidate/v1",
+            "source_sha": SOURCE_SHA,
+            "schema_baseline_sha": "d" * 40,
+            "schema": {"baseline_sha": "d" * 40, "candidate_sha": SOURCE_SHA,
+                       "compatible": True, "migration_changes": []},
+            "source_uri": SOURCE_URI,
+            "source_archive_sha256": ARCHIVE_SHA,
+            "image_uri": IMAGE_URI,
+            "image_digest": DIGEST,
+            "build_id": BUILD_ID,
+            "controller_sha": "e" * 40,
+            "provenance_verified": True,
+            "prepared_at_utc": "2026-12-09T20:43:20Z",
+            "prepared_seconds": 1.25,
+        }
+        self.assertIs(validate_candidate_manifest(manifest), manifest)
+        with self.assertRaisesRegex(ValueError, "metadata schema"):
+            validate_candidate_manifest({**manifest, "workflow": "unexpected"})
+        with self.assertRaisesRegex(ValueError, "schema evidence"):
+            validate_candidate_manifest({**manifest, "schema": {**manifest["schema"], "candidate_sha": "f" * 40}})
+
+    def test_candidate_pr_must_contain_only_exact_manifest(self):
+        source = "a" * 40
+        path = f".release/candidates/{source}.json"
+        self.assertEqual(validate_candidate_pr_paths([path], source), path)
+        for paths in ([path, ".github/workflows/promote-release-candidate.yml"],
+                      [path, "README.md"],
+                      [f".release/candidates/{'b' * 40}.json"]):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "only the exact"):
+                validate_candidate_pr_paths(paths, source)
+
+    def test_candidate_script_reports_sanitized_git_push_error(self):
+        error = subprocess.CalledProcessError(
+            1, ["git", "push"], stderr=("remote: permission denied; "
+                "https://x-access-token:secret-value@github.com/repo "
+                "ghp_abcdefghijklmnopqrstuvwxyz1234567890\n"))
+        output = StringIO()
+        with patch("create_candidate_pr.subprocess.run", side_effect=error):
+            with redirect_stderr(output), self.assertRaisesRegex(SystemExit, "candidate branch push failed"):
+                candidate_run(["git", "push", "--set-upstream", "origin", "branch"], cwd=".")
+        diagnostic = output.getvalue()
+        self.assertIn("permission denied", diagnostic)
+        self.assertIn("[REDACTED]", diagnostic)
+        self.assertNotIn("secret-value", diagnostic)
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz", diagnostic)
+
+    def test_candidate_creation_pushes_manifest_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            bare = Path(td) / "origin.git"
+            fake_bin = Path(td) / "bin"
+            fake_bin.mkdir()
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True, timeout=10)
+            git("config", "user.name", "Candidate Test")
+            git("config", "user.email", "candidate-test@example.invalid")
+            workflow = root / ".github/workflows/promote-release-candidate.yml"
+            workflow.parent.mkdir(parents=True)
+            controller_sha = "e" * 40
+            workflow.write_text(
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
+                f"      controller_sha: {controller_sha}\n"
+                "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n",
+                encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "fixed promotion workflow")
+            source_sha = git("rev-parse", "HEAD").stdout.strip()
+            git("remote", "add", "origin", str(bare))
+            git("push", "-u", "origin", "HEAD:main")
+            manifest = {
+                "format": "clasflo-release-candidate/v1",
+                "source_sha": source_sha,
+                "schema_baseline_sha": "d" * 40,
+                "schema": {"baseline_sha": "d" * 40, "candidate_sha": source_sha,
+                           "compatible": True, "migration_changes": []},
+                "source_uri": SOURCE_URI,
+                "source_archive_sha256": ARCHIVE_SHA,
+                "image_uri": IMAGE_URI,
+                "image_digest": DIGEST,
+                "build_id": BUILD_ID,
+                "controller_sha": controller_sha,
+                "provenance_verified": True,
+                "prepared_at_utc": "2026-12-09T20:43:20Z",
+                "prepared_seconds": 1.25,
+            }
+            manifest_path = Path(td) / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text("#!/bin/sh\nprintf '%s\\n' 'https://github.com/example/repo/pull/1'\n", encoding="utf-8")
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "PYTHONPATH": str(Path(__file__).parent),
+                "SOURCE_SHA": source_sha,
+                "MANIFEST_PATH": str(manifest_path),
+                "GITHUB_TOKEN_CONTEXT_REPOSITORY": "example/repo",
+                "GH_TOKEN": "placeholder-test-token",
+            }
+            result = subprocess.run(["python3", str(Path(__file__).with_name("create_candidate_pr.py"))],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/pull/1", result.stdout)
+            branch = f"release-candidate/{source_sha[:12]}"
+            changed = subprocess.run(["git", f"--git-dir={bare}", "diff-tree", "--no-commit-id",
+                                      "--name-only", "-r", f"refs/heads/{branch}"],
+                                     check=True, capture_output=True, text=True).stdout.splitlines()
+            self.assertEqual(changed, [f".release/candidates/{source_sha}.json"])
+            stored_manifest = subprocess.run(["git", f"--git-dir={bare}", "show",
+                                              f"refs/heads/{branch}:.release/candidates/{source_sha}.json"],
+                                             check=True, capture_output=True, text=True).stdout
+            self.assertEqual(json.loads(stored_manifest), manifest)
+
     def test_cloud_build_requests_sha256_source_provenance(self):
         options = cloud_build_options()
         self.assertEqual(options["sourceProvenanceHash"], ["SHA256"])

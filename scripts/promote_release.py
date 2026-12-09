@@ -15,7 +15,8 @@ from release_controller import (schema_check, validate_candidate_manifest,
                                verify_artifact_provenance, verify_build_record,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
-                               reject_duplicate_candidate, select_build_record)
+                               reject_duplicate_candidate, select_build_record,
+                               validate_candidate_pr_paths)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -38,10 +39,14 @@ def main():
     changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
     paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
     promoter_path = ".github/workflows/promote-release-candidate.yml"
-    if len(paths) != 1 or set(changed) not in ({paths[0]}, {paths[0], promoter_path}):
-        raise SystemExit("promotion commit must contain one candidate manifest and only the pinned promotion workflow")
+    if len(paths) != 1:
+        raise SystemExit("promotion commit must contain exactly one release candidate manifest")
     manifest = json.loads(run(["git", "show", f"{commit}:{paths[0]}"]))
     validate_candidate_manifest(manifest)
+    try:
+        validate_candidate_pr_paths(changed, manifest["source_sha"])
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     controller_sha = os.environ["CONTROLLER_SHA"]
     if manifest.get("controller_sha") != controller_sha:
         raise SystemExit("candidate manifest controller revision differs from the approved promoter")
