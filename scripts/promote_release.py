@@ -15,7 +15,7 @@ from release_controller import (schema_check, validate_candidate_manifest,
                                verify_artifact_provenance, verify_build_record,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
-                               reject_duplicate_candidate)
+                               reject_duplicate_candidate, select_build_record)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -94,11 +94,17 @@ def main():
         archive_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
         if archive_hash != manifest["source_archive_sha256"]:
             raise SystemExit("source archive no longer matches the candidate manifest")
-        build = json.loads(run(["gcloud", "builds", "describe", build_id,
-                                "--project", project, "--region", region, "--format=json"]))
-        verify_build_record(build, build_id=build_id, image_uri=image_uri,
-                            digest=digest, source_sha=source_sha,
-                            source_archive_sha256=archive_hash, source_uri=source_uri)
+        builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
+                                 "--region", region, "--limit", "100", "--format=json"]))
+        try:
+            build = select_build_record(builds, build_id=build_id, source_sha=source_sha,
+                                        source_archive_sha256=archive_hash)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        resolved_source_uri = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri,
+            digest=digest, source_sha=source_sha,
+            source_archive_sha256=archive_hash, source_uri=source_uri)
         image = f"{image_uri}@{digest}"
         provenance = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                      image, "--project", project, "--show-provenance", "--format=json"]))
@@ -106,7 +112,8 @@ def main():
                                    build_id=build_id, project_id=project,
                                    project_number=project_number, region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri)
+                                   source_uri=source_uri,
+                                   resolved_source_uri=resolved_source_uri)
         provenance_path = tmp / "provenance.json"
         provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
         bin_dir = tmp / "bin"
@@ -114,7 +121,7 @@ def main():
         run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],
             env=dict(os.environ, GOBIN=str(bin_dir)), timeout=600)
         run([str(bin_dir / "slsa-verifier"), "verify-image", image,
-             "--provenance-path", str(provenance_path), "--source-uri", source_uri,
+             "--provenance-path", str(provenance_path), "--source-uri", resolved_source_uri,
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         service = os.environ["TRIAL_SERVICE"]
         prior_traffic = []

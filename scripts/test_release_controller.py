@@ -14,6 +14,7 @@ from release_controller import (
     schema_check,
     verify_artifact_provenance,
     verify_build_record,
+    select_build_record,
     verify_human_authorization,
     verify_freshness,
     check_emergency_stop,
@@ -30,7 +31,7 @@ BUILD_ID = "build-1"
 IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
 DIGEST = "sha256:" + "b" * 64
 ARCHIVE_SHA = "c" * 64
-SOURCE_URI = "gs://demo-source/source.tar.gz"
+SOURCE_URI = f"gs://demo-source/release-candidates/{SOURCE_SHA}/candidate-1.tar.gz"
 BUILD_STEPS = [
     {"name": "gcr.io/cloud-builders/gsutil",
      "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
@@ -263,7 +264,10 @@ class ReleaseControllerTests(unittest.TestCase):
                 "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
                 "_IMAGE_TAG": "candidate-1",
             },
-            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "source": {"storageSource": {
+                "bucket": "demo-source",
+                "object": f"release-candidates/{SOURCE_SHA}/candidate-1.tar.gz",
+            }},
             "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
         }
         verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
@@ -278,7 +282,10 @@ class ReleaseControllerTests(unittest.TestCase):
     def test_build_record_rejects_missing_or_substituted_archive_hash(self):
         build = {
             "id": BUILD_ID, "status": "SUCCESS",
-            "source": {"storageSource": {"bucket": "demo-source", "object": "source.tar.gz"}},
+            "source": {"storageSource": {
+                "bucket": "demo-source",
+                "object": f"release-candidates/{SOURCE_SHA}/candidate-1.tar.gz",
+            }},
             "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
                 "fileHash": [{"type": "SHA256",
                               "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
@@ -299,8 +306,59 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
+    def test_cloud_build_staging_copy_is_verified_against_exact_source_hash(self):
+        staged_uri = f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz"
+        build = {
+            "id": BUILD_ID,
+            "status": "SUCCESS",
+            "source": {"storageSource": {
+                "bucket": "demo-source", "object": f"cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz",
+                "generation": "7",
+            }},
+            "sourceProvenance": {
+                "resolvedStorageSource": {
+                    "bucket": "demo-source", "object": f"cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz",
+                },
+                "fileHashes": {staged_uri + "#7": {
+                    "fileHash": [{"type": "SHA256",
+                                  "value": base64.urlsafe_b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+                }},
+            },
+            "steps": BUILD_STEPS,
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA,
+                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        resolved = verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                       digest=DIGEST, source_sha=SOURCE_SHA,
+                                       source_archive_sha256=ARCHIVE_SHA,
+                                       source_uri=SOURCE_URI)
+        self.assertEqual(resolved, staged_uri + "#7")
+        build["source"]["storageSource"]["object"] = "cloud-build-staging/other-commit/candidate-1/build.tar.gz"
+        with self.assertRaisesRegex(ValueError, "different source archive"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                digest=DIGEST, source_sha=SOURCE_SHA,
+                                source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
+    def test_build_selection_requires_exactly_one_source_hash_match(self):
+        rows = [{"id": BUILD_ID, "substitutions": {
+            "_SOURCE_SHA": SOURCE_SHA,
+            "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+            "_IMAGE_TAG": "candidate-1",
+        }}]
+        self.assertEqual(select_build_record(rows, source_sha=SOURCE_SHA,
+                                             source_archive_sha256=ARCHIVE_SHA,
+                                             image_tag="candidate-1"), rows[0])
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            select_build_record(rows + rows, source_sha=SOURCE_SHA,
+                                source_archive_sha256=ARCHIVE_SHA,
+                                image_tag="candidate-1")
+
     def test_artifact_provenance_must_bind_cloud_build_id_and_digest(self):
-        build_uri = BUILD_ID
         payload = {
             "image_summary": {
                 "digest": DIGEST,
@@ -341,6 +399,44 @@ class ReleaseControllerTests(unittest.TestCase):
                                        source_uri=SOURCE_URI)
         payload["image_summary"]["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(ValueError, "different image digest"):
+            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
+                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
+                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                       source_uri=SOURCE_URI)
+
+    def test_legacy_cloud_build_provenance_accepts_verified_staging_material(self):
+        staged_uri = f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz#7"
+        payload = {
+            "image_summary": {
+                "digest": DIGEST,
+                "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
+            },
+            "provenance_summary": {"provenance": [{
+                "build": {"intotoStatement": {
+                    "predicateType": "https://slsa.dev/provenance/v0.1",
+                    "subject": [{"digest": {"sha256": "b" * 64}}],
+                    "slsaProvenance": {
+                        "metadata": {"buildInvocationId": BUILD_ID},
+                        "materials": [{"uri": staged_uri,
+                                       "digest": {"sha256": ARCHIVE_SHA}}],
+                        "recipe": {"arguments": {
+                            "name": "projects/123456789/locations/us-east1/builds/build-1",
+                            "substitutions": {
+                                "_SOURCE_SHA": SOURCE_SHA,
+                                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                            },
+                        }},
+                    },
+                }},
+                "envelope": {"payload": "signed", "signatures": [{"sig": "signed"}]},
+            }]},
+        }
+        verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
+                                   build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
+                                   source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                   source_uri=SOURCE_URI, resolved_source_uri=staged_uri)
+        payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["materials"][0]["digest"]["sha256"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
             verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
