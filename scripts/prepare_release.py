@@ -12,7 +12,7 @@ import time
 
 from release_controller import (schema_check, validate_candidate_manifest,
                                 verify_artifact_provenance, verify_build_record,
-                                reject_duplicate_candidate)
+                                reject_duplicate_candidate, select_build_record)
 
 
 def cloud_build_options():
@@ -117,26 +117,31 @@ def main():
         build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
         if not build_service_account.startswith("projects/"):
             build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        output = run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
-                      "--region", region, "--config", str(config_path),
-                      "--service-account", build_service_account,
-                      "--gcs-source-staging-dir",
-                      f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
-                      "--format=json", "--quiet"], timeout=7200)
-        submit = json.loads(output)
-        build_id = submit.get("id")
+        run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
+             "--region", region, "--config", str(config_path),
+             "--service-account", build_service_account,
+             "--gcs-source-staging-dir",
+             f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
+             "--format=json", "--quiet"], timeout=7200)
+        builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
+                                 "--region", region, "--limit", "100", "--format=json"]))
+        try:
+            build = select_build_record(builds, source_sha=source_sha,
+                                        source_archive_sha256=archive_hash, image_tag=tag)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        build_id = build.get("id")
         if not build_id:
-            raise SystemExit("Cloud Build submission returned no build ID")
-        build = json.loads(run(["gcloud", "builds", "describe", build_id, "--project", project,
-                                "--region", region, "--format=json"]))
+            raise SystemExit("Cloud Build list returned a matching record without an ID")
         result_rows = build.get("results", {}).get("images", [])
         row = next((x for x in result_rows if x.get("name") == f"{image_uri}:{tag}"), None)
         if not row or not row.get("digest"):
             raise SystemExit("successful build did not report an immutable image digest")
         digest = row["digest"]
-        verify_build_record(build, build_id=build_id, image_uri=image_uri, digest=digest,
-                            source_sha=source_sha, source_archive_sha256=archive_hash,
-                            source_uri=source_uri)
+        resolved_source_uri = verify_build_record(
+            build, build_id=build_id, image_uri=image_uri, digest=digest,
+            source_sha=source_sha, source_archive_sha256=archive_hash,
+            source_uri=source_uri)
         describe = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                   f"{image_uri}@{digest}", "--project", project,
                                   "--show-provenance", "--format=json"]))
@@ -146,7 +151,8 @@ def main():
                                    build_id=build_id, project_id=project, project_number=project_number,
                                    region=region,
                                    source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri)
+                                   source_uri=source_uri,
+                                   resolved_source_uri=resolved_source_uri)
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         env = dict(os.environ, GOBIN=str(bin_dir))
@@ -155,7 +161,7 @@ def main():
         run([str(bin_dir / "slsa-verifier"), "verify-image", f"{image_uri}@{digest}",
              "--provenance-path", str(provenance_path),
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker",
-             "--source-uri", source_uri], timeout=600)
+             "--source-uri", resolved_source_uri], timeout=600)
         manifest = {
             "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,

@@ -276,17 +276,34 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
     storage = (build.get("source", {}).get("storageSource") or
                build.get("sourceProvenance", {}).get("resolvedStorageSource") or {})
     actual_uri = (f"gs://{storage.get('bucket')}/{storage.get('object')}"
-                   if storage.get("bucket") and storage.get("object") else "")
-    if actual_uri != source_uri:
+                  if storage.get("bucket") and storage.get("object") else "")
+    source = urllib.parse.urlsplit(source_uri)
+    tag = build.get("substitutions", {}).get("_IMAGE_TAG", "")
+    expected_source_path = f"release-candidates/{source_sha}/{tag}.tar.gz"
+    if source.scheme != "gs" or not source.netloc or source.path.lstrip("/") != expected_source_path:
+        raise ValueError("candidate source URI is not the exact archive for this commit and build tag")
+    staged_prefix = f"cloud-build-staging/{source_sha}/{tag}/"
+    is_cloud_build_staging_copy = (
+        source.scheme == "gs" and storage.get("bucket") == source.netloc and
+        storage.get("object", "").startswith(staged_prefix)
+    )
+    if actual_uri != source_uri and not is_cloud_build_staging_copy:
         raise ValueError("Cloud Build ran from a different source archive")
+    resolved = build.get("sourceProvenance", {}).get("resolvedStorageSource") or {}
+    if resolved and (resolved.get("bucket") != storage.get("bucket") or
+                     resolved.get("object") != storage.get("object")):
+        raise ValueError("Cloud Build source provenance references a different staged archive")
     provenance_hashes = build.get("sourceProvenance", {}).get("fileHashes", {})
-    expected_archive_hash = base64.b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii")
+    expected_archive_hashes = {
+        base64.b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii"),
+        base64.urlsafe_b64encode(bytes.fromhex(source_archive_sha256)).decode("ascii"),
+    }
     matching_hashes = [
         item for key, hashes in provenance_hashes.items()
-        if key == source_uri or key.startswith(source_uri + "#")
+        if key == actual_uri or key.startswith(actual_uri + "#")
         for item in hashes.get("fileHash", [])
     ]
-    if not any(item.get("type") == "SHA256" and item.get("value") == expected_archive_hash
+    if not any(item.get("type") == "SHA256" and item.get("value") in expected_archive_hashes
                for item in matching_hashes):
         raise ValueError("Cloud Build source provenance does not match the exact archive SHA-256")
     steps = build.get("steps", [])
@@ -306,10 +323,13 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                   if item.get("name") == expected_name and item.get("digest") == digest), None)
     if match is None:
         raise ValueError("Cloud Build result does not contain the exact Artifact Registry digest")
+    generation = storage.get("generation")
+    return f"{actual_uri}#{generation}" if generation else actual_uri
 
 
 def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
-                               source_sha, source_archive_sha256, source_uri):
+                               source_sha, source_archive_sha256, source_uri,
+                               resolved_source_uri=None):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -333,9 +353,14 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         signed_build = (statement.get("slsaProvenance", {}).get("recipe", {}).get("arguments") or
                         predicate.get("buildDefinition", {}).get("externalParameters") or {})
         substitutions = signed_build.get("substitutions", {})
-        dependencies = predicate.get("buildDefinition", {}).get("resolvedDependencies", [])
+        dependencies = (predicate.get("buildDefinition", {}).get("resolvedDependencies") or
+                        statement.get("slsaProvenance", {}).get("materials", []))
+        source_uris = {source_uri}
+        if resolved_source_uri:
+            source_uris.add(resolved_source_uri)
         source_material_matches = any(
-            (item.get("uri") == source_uri or item.get("uri", "").startswith(source_uri + "#"))
+            any(item.get("uri") == uri or item.get("uri", "").startswith(uri + "#")
+                for uri in source_uris)
             and item.get("digest", {}).get("sha256") == source_archive_sha256
             for item in dependencies
         )
@@ -350,6 +375,18 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                 envelope.get("payload") and envelope.get("signatures")):
             return record
     raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
+
+
+def select_build_record(builds, *, source_sha, source_archive_sha256,
+                        image_tag=None, build_id=None):
+    matches = [build for build in builds
+               if (not build_id or build.get("id") == build_id) and
+               build.get("substitutions", {}).get("_SOURCE_SHA") == source_sha and
+               build.get("substitutions", {}).get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
+               (not image_tag or build.get("substitutions", {}).get("_IMAGE_TAG") == image_tag)]
+    if len(matches) != 1:
+        raise ValueError("Cloud Build list did not return exactly one matching submitted build")
+    return matches[0]
 
 
 def validate_candidate_manifest(manifest):
