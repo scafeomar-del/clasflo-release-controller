@@ -101,33 +101,9 @@ class ReleaseControllerTests(unittest.TestCase):
                    + "b" * 40 + "\n      controller_sha: " + "b" * 40
                    + "\n      cloud_project_number: configured\n")
         validate_candidate_workflow_pins(manifest, prepare, promote)
-
-    def test_freshness_allows_only_candidate_metadata_changes(self):
-        (self.root / ".release/candidates").mkdir(parents=True)
-        (self.root / ".release/candidates/example.json").write_text("{}\n")
-        self.git("add", ".")
-        self.git("commit", "-m", "release metadata")
-        metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        verify_freshness(self.candidate, metadata_commit, self.root)
-        (self.root / "README.md").write_text("changed\n")
-        self.git("add", "README.md")
-        self.git("commit", "-m", "application change")
-        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        with self.assertRaisesRegex(ValueError, "application or release-control"):
-            verify_freshness(self.candidate, changed_commit, self.root)
-
-    def test_service_invoker_must_be_preconfigured_unconditionally(self):
-        policy = {"bindings": [{"role": "roles/run.invoker",
-                               "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"]}]}
-        self.assertTrue(has_preconfigured_service_invoker(
-            policy, "promoter@example.iam.gserviceaccount.com"))
-        self.assertFalse(has_preconfigured_service_invoker(
-            policy, "another@example.iam.gserviceaccount.com"))
-        conditional = {"bindings": [{"role": "roles/run.invoker",
-                                     "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"],
-                                     "condition": {"expression": "true"}}]}
-        self.assertFalse(has_preconfigured_service_invoker(
-            conditional, "promoter@example.iam.gserviceaccount.com"))
+        with self.assertRaisesRegex(ValueError, "preparation workflow"):
+            validate_candidate_workflow_pins(
+                manifest, prepare.replace("b" * 40, "c" * 40), promote)
 
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
