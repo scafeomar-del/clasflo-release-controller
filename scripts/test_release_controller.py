@@ -52,9 +52,72 @@ BUILD_STEPS = [
 
 
 class ReleaseControllerTests(unittest.TestCase):
+    def test_human_authorization_fetches_merger_from_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "2026-12-10T00:01:48Z",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        full = {**associated, "merged_by": {"type": "User", "id": 279347726},
+                "head": {"repo": {"full_name": "owner/app"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/app"}}}
+        calls = []
+        def gh_api(path):
+            calls.append(path)
+            return [associated] if path.endswith("/pulls") else full
+        pr = fetch_merged_pr_for_commit("owner/app", commit, gh_api)
+        verify_human_authorization(pr, allowed_actor_id="279347726",
+                                   commit_sha=commit, source_sha="a" * 40)
+        self.assertEqual(pr["merged_by"]["id"], 279347726)
+        self.assertEqual(calls, [
+            f"repos/owner/app/commits/{commit}/pulls",
+            "repos/owner/app/pulls/580",
+        ])
+
+    def test_human_authorization_rejects_mismatched_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "now",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        calls = iter([[associated], {**associated, "merge_commit_sha": "e" * 40}])
+        with self.assertRaisesRegex(ValueError, "full candidate PR record"):
+            fetch_merged_pr_for_commit("owner/app", commit, lambda _: next(calls))
+
+    def test_manifest_separates_preparation_and_promotion_controller_pins(self):
+        manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=["a" * 40, "c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "preparation controller"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "pinned promoter"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["a" * 40], promotion_sha="d" * 40)
+
+    def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
+        manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
+        prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
+                   + "a" * 40 + "\n      controller_sha: " + "a" * 40
+                   + "\n      promotion_controller_sha: " + "b" * 40 + "\n")
+        promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
+                   + "b" * 40 + "\n      controller_sha: " + "b" * 40
+                   + "\n      cloud_project_number: configured\n")
+        validate_candidate_workflow_pins(manifest, prepare, promote)
+
+    def test_freshness_allows_only_candidate_metadata_changes(self):
+        (self.root / ".release/candidates").mkdir(parents=True)
+        (self.root / ".release/candidates/example.json").write_text("{}\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "release metadata")
+        metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, metadata_commit, self.root)
+        (self.root / "README.md").write_text("changed\n")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "application change")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, changed_commit, self.root)
+
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
-            "format": "clasflo-release-candidate/v1",
+            "format": "clasflo-release-candidate/v2",
             "source_sha": SOURCE_SHA,
             "schema_baseline_sha": "d" * 40,
             "schema": {"baseline_sha": "d" * 40, "candidate_sha": SOURCE_SHA,
@@ -65,6 +128,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "image_digest": DIGEST,
             "build_id": BUILD_ID,
             "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
             "provenance_verified": True,
             "prepared_at_utc": "2026-12-09T20:43:20Z",
             "prepared_seconds": 1.25,
@@ -116,7 +180,13 @@ class ReleaseControllerTests(unittest.TestCase):
             git("config", "user.email", "candidate-test@example.invalid")
             workflow = root / ".github/workflows/promote-release-candidate.yml"
             workflow.parent.mkdir(parents=True)
+            prepare_sha = "d" * 40
             controller_sha = "e" * 40
+            (workflow.parent / "prepare-release-candidate.yml").write_text(
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prepare_sha}\n"
+                f"      controller_sha: {prepare_sha}\n"
+                f"      promotion_controller_sha: {controller_sha}\n",
+                encoding="utf-8")
             workflow.write_text(
                 f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
                 f"      controller_sha: {controller_sha}\n"
@@ -128,7 +198,7 @@ class ReleaseControllerTests(unittest.TestCase):
             git("remote", "add", "origin", str(bare))
             git("push", "-u", "origin", "HEAD:main")
             manifest = {
-                "format": "clasflo-release-candidate/v1",
+                "format": "clasflo-release-candidate/v2",
                 "source_sha": source_sha,
                 "schema_baseline_sha": "d" * 40,
                 "schema": {"baseline_sha": "d" * 40, "candidate_sha": source_sha,
@@ -138,7 +208,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "image_uri": IMAGE_URI,
                 "image_digest": DIGEST,
                 "build_id": BUILD_ID,
-                "controller_sha": controller_sha,
+                "controller_sha": prepare_sha,
+                "promotion_controller_sha": controller_sha,
                 "provenance_verified": True,
                 "prepared_at_utc": "2026-12-09T20:43:20Z",
                 "prepared_seconds": 1.25,
