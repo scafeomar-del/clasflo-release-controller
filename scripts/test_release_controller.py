@@ -95,11 +95,11 @@ class ReleaseControllerTests(unittest.TestCase):
     def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
         manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
         prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
-                   + "a" * 40 + "\n      controller_sha: " + "a" * 40
-                   + "\n      promotion_controller_sha: " + "b" * 40 + "\n")
+                   + "a" * 40 + chr(10) + "      controller_sha: " + "a" * 40
+                   + chr(10) + "      promotion_controller_sha: " + "b" * 40 + chr(10))
         promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
-                   + "b" * 40 + "\n      controller_sha: " + "b" * 40
-                   + "\n      cloud_project_number: configured\n")
+                   + "b" * 40 + chr(10) + "      controller_sha: " + "b" * 40
+                   + chr(10) + "      cloud_project_number: configured" + chr(10))
         validate_candidate_workflow_pins(manifest, prepare, promote)
         with self.assertRaisesRegex(ValueError, "preparation workflow"):
             validate_candidate_workflow_pins(
@@ -360,7 +360,7 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_freshness_allows_only_release_candidate_metadata_after_source(self):
         (self.root / ".release/candidates").mkdir(parents=True)
-        (self.root / ".release/candidates/example.json").write_text("{}\\n")
+        (self.root / ".release/candidates/example.json").write_text("{}")
         self.git("add", ".")
         self.git("commit", "-m", "release metadata only")
         metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
