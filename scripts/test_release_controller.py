@@ -21,6 +21,9 @@ from release_controller import (
     verify_build_record,
     select_build_record,
     verify_human_authorization,
+    fetch_merged_pr_for_commit,
+    verify_manifest_controller_pins,
+    validate_candidate_workflow_pins,
     verify_freshness,
     check_emergency_stop,
     restore_traffic,
@@ -239,6 +242,74 @@ class ReleaseControllerTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, message):
                 verify_human_authorization(candidate, allowed_actor_id="279347726",
                                            commit_sha="f" * 40, source_sha="a" * 40)
+
+    def test_human_authorization_fetches_merger_from_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "2026-12-10T00:01:48Z",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        full = {**associated, "merged_by": {"type": "User", "id": 279347726},
+                "head": {"repo": {"full_name": "owner/app"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/app"}}}
+        calls = []
+
+        def gh_api(path):
+            calls.append(path)
+            return [associated] if path.endswith("/pulls") else full
+
+        pr = fetch_merged_pr_for_commit("owner/app", commit, gh_api)
+        self.assertEqual(pr["merged_by"]["id"], 279347726)
+        verify_human_authorization(pr, allowed_actor_id="279347726",
+                                   commit_sha=commit, source_sha="a" * 40)
+        self.assertEqual(calls, [
+            f"repos/owner/app/commits/{commit}/pulls",
+            "repos/owner/app/pulls/580",
+        ])
+
+    def test_human_authorization_rejects_mismatched_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "now",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        calls = iter([[associated], {**associated, "merge_commit_sha": "e" * 40}])
+        with self.assertRaisesRegex(ValueError, "full candidate PR record"):
+            fetch_merged_pr_for_commit("owner/app", commit, lambda _: next(calls))
+
+    def test_manifest_separates_preparation_and_promotion_controller_pins(self):
+        manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=["a" * 40, "c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "preparation controller"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "pinned promoter"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["a" * 40], promotion_sha="d" * 40)
+
+    def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
+        manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
+        prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
+                   + "a" * 40 + "\\n      controller_sha: " + "a" * 40
+                   + "\\n      promotion_controller_sha: " + "b" * 40 + "\\n")
+        promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
+                   + "b" * 40 + "\\n      controller_sha: " + "b" * 40
+                   + "\\n      cloud_project_number: configured\\n")
+        validate_candidate_workflow_pins(manifest, prepare, promote)
+        with self.assertRaisesRegex(ValueError, "preparation workflow"):
+            validate_candidate_workflow_pins(
+                manifest, prepare.replace("b" * 40, "c" * 40), promote)
+
+    def test_freshness_allows_only_release_candidate_metadata_after_source(self):
+        (self.root / ".release/candidates").mkdir(parents=True)
+        (self.root / ".release/candidates/example.json").write_text("{}\\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "release metadata only")
+        metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, metadata_commit, self.root)
+        (self.root / "README.md").write_text("application changed\\n")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "application change")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, changed_commit, self.root)
 
     def test_stale_candidate_and_emergency_stop_reject(self):
         verify_freshness("a" * 40, "a" * 40)
