@@ -5,6 +5,7 @@ on:
     inputs:
       operation: { type: string, required: true }
       controller_sha: { type: string, required: true }
+      promotion_controller_sha: { type: string, required: true }
       source_sha: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
       schema_evidence_json: { type: string, required: false, default: '' }
@@ -174,6 +175,7 @@ jobs:
           SCHEMA_EVIDENCE_JSON: ${{ inputs.schema_evidence_json }}
           GH_TOKEN: ${{ github.token }}
           CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          PROMOTION_CONTROLLER_SHA: ${{ inputs.promotion_controller_sha }}
           CLOUD_PROJECT: ${{ inputs.cloud_project }}
           CLOUD_PROJECT_NUMBER: ${{ inputs.cloud_project_number }}
           CLOUD_REGION: ${{ inputs.cloud_region }}
