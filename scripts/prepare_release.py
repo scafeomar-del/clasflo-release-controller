@@ -168,6 +168,7 @@ def main():
             "source_archive_sha256": archive_hash, "source_uri": source_uri,
             "build_id": build_id, "image_uri": image_uri, "image_digest": digest,
             "provenance_verified": True, "controller_sha": os.environ["CONTROLLER_SHA"],
+            "promotion_controller_sha": os.environ["PROMOTION_CONTROLLER_SHA"],
             "prepared_seconds": round(time.monotonic() - started, 3),
             "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
