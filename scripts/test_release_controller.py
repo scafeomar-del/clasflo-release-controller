@@ -23,6 +23,7 @@ from release_controller import (
     verify_human_authorization,
     fetch_merged_pr_for_commit,
     verify_manifest_controller_pins,
+    has_preconfigured_service_invoker,
     validate_candidate_workflow_pins,
     verify_freshness,
     check_emergency_stop,
@@ -114,6 +115,19 @@ class ReleaseControllerTests(unittest.TestCase):
         changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
         with self.assertRaisesRegex(ValueError, "application or release-control"):
             verify_freshness(self.candidate, changed_commit, self.root)
+
+    def test_service_invoker_must_be_preconfigured_unconditionally(self):
+        policy = {"bindings": [{"role": "roles/run.invoker",
+                               "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"]}]}
+        self.assertTrue(has_preconfigured_service_invoker(
+            policy, "promoter@example.iam.gserviceaccount.com"))
+        self.assertFalse(has_preconfigured_service_invoker(
+            policy, "another@example.iam.gserviceaccount.com"))
+        conditional = {"bindings": [{"role": "roles/run.invoker",
+                                     "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"],
+                                     "condition": {"expression": "true"}}]}
+        self.assertFalse(has_preconfigured_service_invoker(
+            conditional, "promoter@example.iam.gserviceaccount.com"))
 
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
