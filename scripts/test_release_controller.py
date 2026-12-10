@@ -55,7 +55,7 @@ BUILD_STEPS = [
 class ReleaseControllerTests(unittest.TestCase):
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
-            "format": "clasflo-release-candidate/v1",
+            "format": "clasflo-release-candidate/v2",
             "source_sha": SOURCE_SHA,
             "schema_baseline_sha": "d" * 40,
             "schema": {"baseline_sha": "d" * 40, "candidate_sha": SOURCE_SHA,
@@ -66,6 +66,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "image_digest": DIGEST,
             "build_id": BUILD_ID,
             "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
             "provenance_verified": True,
             "prepared_at_utc": "2026-12-09T20:43:20Z",
             "prepared_seconds": 1.25,
@@ -121,6 +122,7 @@ class ReleaseControllerTests(unittest.TestCase):
             workflow.write_text(
                 f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
                 f"      controller_sha: {controller_sha}\n"
+                f"      promotion_controller_sha: {controller_sha}\n"
                 "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n",
                 encoding="utf-8")
             git("add", ".")
@@ -129,7 +131,7 @@ class ReleaseControllerTests(unittest.TestCase):
             git("remote", "add", "origin", str(bare))
             git("push", "-u", "origin", "HEAD:main")
             manifest = {
-                "format": "clasflo-release-candidate/v1",
+                "format": "clasflo-release-candidate/v2",
                 "source_sha": source_sha,
                 "schema_baseline_sha": "d" * 40,
                 "schema": {"baseline_sha": "d" * 40, "candidate_sha": source_sha,
@@ -139,7 +141,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "image_uri": IMAGE_URI,
                 "image_digest": DIGEST,
                 "build_id": BUILD_ID,
-                "controller_sha": controller_sha,
+                "controller_sha": "d" * 40,
+                "promotion_controller_sha": controller_sha,
                 "provenance_verified": True,
                 "prepared_at_utc": "2026-12-09T20:43:20Z",
                 "prepared_seconds": 1.25,
