@@ -425,11 +425,11 @@ def validate_candidate_manifest(manifest):
     allowed_fields = {
         "format", "source_sha", "schema_baseline_sha", "schema", "source_uri",
         "source_archive_sha256", "image_uri", "image_digest", "build_id",
-        "controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
+        "controller_sha", "promotion_controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
     }
     if set(manifest) != allowed_fields:
         raise ValueError("candidate manifest fields do not match the immutable release metadata schema")
-    if manifest.get("format") != "clasflo-release-candidate/v1":
+    if manifest.get("format") != "clasflo-release-candidate/v2":
         raise ValueError("candidate manifest format is unsupported")
     if not SHA_RE.fullmatch(manifest.get("source_sha", "")):
         raise ValueError("candidate manifest has no full application source SHA")
@@ -441,11 +441,8 @@ def validate_candidate_manifest(manifest):
         raise ValueError("candidate manifest has no source archive hash")
     if not DIGEST_RE.fullmatch(manifest.get("image_digest", "")):
         raise ValueError("candidate manifest has no immutable image digest")
-    if not SHA_RE.fullmatch(manifest.get("controller_sha", "")):
-        raise ValueError("candidate manifest has no exact preparation controller SHA")
-    promotion_sha = manifest.get("promotion_controller_sha")
-    if promotion_sha is not None and not SHA_RE.fullmatch(promotion_sha):
-        raise ValueError("candidate manifest promotion controller SHA is invalid")
+    if not SHA_RE.fullmatch(manifest.get("promotion_controller_sha", "")):
+        raise ValueError("candidate manifest has no exact promotion controller SHA")
     if not manifest.get("build_id") or not manifest.get("image_uri"):
         raise ValueError("candidate manifest has no Cloud Build or image identity")
     if not isinstance(manifest.get("source_uri"), str) or not manifest["source_uri"].startswith("gs://"):
