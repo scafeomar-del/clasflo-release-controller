@@ -11,7 +11,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-from release_controller import (schema_check, validate_candidate_manifest,
+from release_controller import (reverify_manifest_schema, validate_candidate_manifest,
                                verify_artifact_provenance, verify_build_record,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
@@ -74,14 +74,13 @@ def main():
         raise SystemExit("candidate schema baseline differs from the approved isolated baseline")
     run(["git", "cat-file", "-e", f"{source_sha}^{{commit}}"])
     run(["git", "merge-base", "--is-ancestor", source_sha, commit])
-    source_result = json.loads(run(["python3", "-c",
-         "import json,sys; from release_controller import schema_check; "
-         "print(json.dumps(schema_check(sys.argv[1],sys.argv[2],'.')))" , baseline, source_sha],
-         env=dict(os.environ, PYTHONPATH=os.environ["CONTROLLER_DIR"] + "/scripts")))
-    if source_result.get("migration_changes"):
-        raise SystemExit("schema-changing candidates are unsupported by this isolated prototype")
-    if source_result != manifest.get("schema"):
-        raise SystemExit("candidate schema evidence does not match the exact approved source commits")
+    try:
+        reverify_manifest_schema(
+            manifest, repo_root=".", github_token=os.environ.get("GH_TOKEN"),
+            repo_full_name=repo_name,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     source_uri = manifest["source_uri"]
     image_uri = manifest["image_uri"]
     digest = manifest["image_digest"]
