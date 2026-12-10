@@ -8,7 +8,8 @@ import re
 import subprocess
 import sys
 
-from release_controller import validate_candidate_manifest, reject_duplicate_candidate
+from release_controller import (validate_candidate_manifest, reject_duplicate_candidate,
+                               validate_candidate_workflow_pins)
 
 
 SECRET_PATTERNS = (
@@ -63,22 +64,14 @@ def main():
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # Promotion authority is fixed on main. A candidate may carry release metadata only.
+    prepare_path = repo / ".github" / "workflows" / "prepare-release-candidate.yml"
+    prepare = prepare_path.read_text(encoding="utf-8")
     promoter_path = repo / ".github" / "workflows" / "promote-release-candidate.yml"
     promoter = promoter_path.read_text(encoding="utf-8")
-    use_pins = re.findall(
-        r"clasflo-release-controller/\.github/workflows/promote\.yml@([0-9a-f]{40})",
-        promoter,
-    )
-    input_pins = re.findall(r"^\s+controller_sha: ([0-9a-f]{40})$", promoter, re.MULTILINE)
-    if len(use_pins) != 1 or len(input_pins) != 1 or use_pins[0] != input_pins[0]:
-        raise SystemExit("existing promote workflow has an unexpected controller pin")
-    controller_sha = manifest["controller_sha"]
-    project_number_line = "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n"
-    if use_pins[0] != controller_sha:
-        raise SystemExit("fixed promote workflow does not pin the manifest controller revision")
-    if project_number_line not in promoter:
-        raise SystemExit("fixed promote workflow is missing its configured project number input")
+    try:
+        validate_candidate_workflow_pins(manifest, prepare, promoter)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     run(["git", "config", "user.name", "github-actions[bot]"], cwd=repo)
     run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=repo)

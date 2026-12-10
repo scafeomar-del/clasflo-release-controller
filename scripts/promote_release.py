@@ -16,7 +16,8 @@ from release_controller import (schema_check, validate_candidate_manifest,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
                                reject_duplicate_candidate, select_build_record,
-                               validate_candidate_pr_paths)
+                               validate_candidate_pr_paths, fetch_merged_pr_for_commit,
+                               verify_manifest_controller_pins, has_preconfigured_service_invoker)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -30,12 +31,13 @@ def main():
     check_emergency_stop(os.environ.get("EMERGENCY_STOP", "false"))
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
-    api = f"repos/{repo_name}/commits/{commit}/pulls"
-    pulls = json.loads(run(["gh", "api", api]))
-    prs = [p for p in pulls if p.get("merged_at") and p.get("base", {}).get("ref") == "main"]
-    if len(prs) != 1:
-        raise SystemExit("promotion commit is not associated with exactly one merged candidate PR")
-    pr = prs[0]
+    try:
+        pr = fetch_merged_pr_for_commit(
+            repo_name, commit,
+            lambda api_path: json.loads(run(["gh", "api", api_path])),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
     paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
     promoter_path = ".github/workflows/promote-release-candidate.yml"
@@ -48,22 +50,23 @@ def main():
     except ValueError as exc:
         raise SystemExit(str(exc))
     controller_sha = os.environ["CONTROLLER_SHA"]
-    if manifest.get("controller_sha") != controller_sha:
-        raise SystemExit("candidate manifest controller revision differs from the approved promoter")
+    try:
+        preparation_shas = json.loads(os.environ["PREPARATION_CONTROLLER_SHAS_JSON"])
+        verify_manifest_controller_pins(manifest, preparation_shas=preparation_shas,
+                                        promotion_sha=controller_sha)
+    except (KeyError, json.JSONDecodeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     promoter = run(["git", "show", f"{commit}:{promoter_path}"])
     if f"promote.yml@{controller_sha}" not in promoter or f"controller_sha: {controller_sha}" not in promoter:
         raise SystemExit("candidate promotion workflow does not pin the approved controller")
     if "cloud_project_number:" not in promoter:
         raise SystemExit("candidate promotion workflow does not pass the project number")
     source_sha = manifest["source_sha"]
-    try:
-        verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
-                                   commit_sha=commit, source_sha=source_sha)
-    except ValueError as exc:
-        raise SystemExit(str(exc))
     first_parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
     try:
-        verify_freshness(source_sha, first_parent)
+        verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                                   commit_sha=commit, source_sha=first_parent)
+        verify_freshness(source_sha, first_parent, repo_root=".")
     except ValueError as exc:
         raise SystemExit(str(exc))
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
@@ -129,6 +132,11 @@ def main():
              "--provenance-path", str(provenance_path), "--source-uri", resolved_source_uri,
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
         service = os.environ["TRIAL_SERVICE"]
+        iam_policy = json.loads(run(["gcloud", "run", "services", "get-iam-policy", service,
+                                     "--project", project, "--region", region, "--format=json"]))
+        if not has_preconfigured_service_invoker(
+                iam_policy, os.environ["PROMOTE_SERVICE_ACCOUNT"]):
+            raise SystemExit("promotion identity lacks a preconfigured service-level Cloud Run invoker binding")
         prior_traffic = []
         existing = subprocess.run(["gcloud", "run", "services", "describe", service,
                                    "--project", project, "--region", region, "--format=json"],
@@ -160,10 +168,6 @@ def main():
         service_url = service_data.get("status", {}).get("url")
         if not service_url:
             raise SystemExit("Cloud Run did not return the service URL")
-        run(["gcloud", "run", "services", "add-iam-policy-binding", service,
-             "--project", project, "--region", region,
-             "--member", f"serviceAccount:{os.environ['PROMOTE_SERVICE_ACCOUNT']}",
-             "--role", "roles/run.invoker", "--quiet"], capture=False)
         token = run(["gcloud", "auth", "print-identity-token", "--audiences", service_url]).strip()
         request = urllib.request.Request(candidate_url.rstrip("/") + "/login",
                                          headers={"Authorization": f"Bearer {token}"})

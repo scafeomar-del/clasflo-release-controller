@@ -63,6 +63,36 @@ def classify_paths(paths):
     return {"risk": overall, "files": files}
 
 
+def fetch_merged_pr_for_commit(repo_full_name, commit_sha, gh_api):
+    """Fetch the full merged PR after resolving its commit association.
+
+    GitHub's commit-to-pulls endpoint omits merged_by. The full pull request
+    endpoint provides the merger identity required for human authorization.
+    """
+    if not isinstance(repo_full_name, str) or repo_full_name.count("/") != 1:
+        raise ValueError("promotion repository identity is invalid")
+    if not SHA_RE.fullmatch(commit_sha or ""):
+        raise ValueError("promotion commit must be a full SHA")
+    associated = gh_api(f"repos/{repo_full_name}/commits/{commit_sha}/pulls")
+    if not isinstance(associated, list):
+        raise ValueError("commit-to-PR lookup returned an invalid response")
+    matches = [pr for pr in associated
+               if isinstance(pr, dict) and pr.get("merged_at")
+               and pr.get("merge_commit_sha") == commit_sha
+               and pr.get("base", {}).get("ref") == "main"]
+    if len(matches) != 1:
+        raise ValueError("promotion commit is not associated with exactly one merged candidate PR")
+    number = matches[0].get("number")
+    if not isinstance(number, int) or number < 1:
+        raise ValueError("associated candidate PR number is invalid")
+    pr = gh_api(f"repos/{repo_full_name}/pulls/{number}")
+    if (not isinstance(pr, dict) or pr.get("number") != number
+            or pr.get("merge_commit_sha") != commit_sha or not pr.get("merged_at")
+            or pr.get("base", {}).get("ref") != "main"):
+        raise ValueError("full candidate PR record does not match the promotion commit")
+    return pr
+
+
 def verify_commit_range(baseline_sha, candidate_sha, repo_root):
     if not SHA_RE.fullmatch(baseline_sha or ""):
         raise ValueError("schema baseline must be a full 40-character commit SHA")
@@ -395,11 +425,11 @@ def validate_candidate_manifest(manifest):
     allowed_fields = {
         "format", "source_sha", "schema_baseline_sha", "schema", "source_uri",
         "source_archive_sha256", "image_uri", "image_digest", "build_id",
-        "controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
+        "controller_sha", "promotion_controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
     }
     if set(manifest) != allowed_fields:
         raise ValueError("candidate manifest fields do not match the immutable release metadata schema")
-    if manifest.get("format") != "clasflo-release-candidate/v1":
+    if manifest.get("format") != "clasflo-release-candidate/v2":
         raise ValueError("candidate manifest format is unsupported")
     if not SHA_RE.fullmatch(manifest.get("source_sha", "")):
         raise ValueError("candidate manifest has no full application source SHA")
@@ -411,6 +441,8 @@ def validate_candidate_manifest(manifest):
         raise ValueError("candidate manifest has no source archive hash")
     if not DIGEST_RE.fullmatch(manifest.get("image_digest", "")):
         raise ValueError("candidate manifest has no immutable image digest")
+    if not SHA_RE.fullmatch(manifest.get("promotion_controller_sha", "")):
+        raise ValueError("candidate manifest has no exact promotion controller SHA")
     if not manifest.get("build_id") or not manifest.get("image_uri"):
         raise ValueError("candidate manifest has no Cloud Build or image identity")
     if not isinstance(manifest.get("source_uri"), str) or not manifest["source_uri"].startswith("gs://"):
@@ -435,6 +467,60 @@ def validate_candidate_pr_paths(paths, source_sha):
         raise ValueError("candidate PR must contain only the exact immutable release manifest")
     return expected
 
+
+def verify_manifest_controller_pins(manifest, *, preparation_shas, promotion_sha):
+    """Bind preparer and promoter revisions to separate exact SHA pins."""
+    if not isinstance(preparation_shas, list) or not preparation_shas:
+        raise ValueError("no exact preparation controller revisions are authorized")
+    if any(not SHA_RE.fullmatch(value or "") for value in preparation_shas):
+        raise ValueError("an authorized preparation controller revision is invalid")
+    if manifest.get("controller_sha") not in preparation_shas:
+        raise ValueError("candidate manifest preparation controller revision is not authorized")
+    if not SHA_RE.fullmatch(promotion_sha or ""):
+        raise ValueError("promotion controller revision is invalid")
+    if manifest.get("promotion_controller_sha") != promotion_sha:
+        raise ValueError("candidate manifest promotion controller revision differs from the pinned promoter")
+
+
+def has_preconfigured_service_invoker(policy, service_account):
+    """Require an existing unconditional service-scoped invoker binding."""
+    if not isinstance(policy, dict) or not isinstance(service_account, str):
+        return False
+    principal = f"serviceAccount:{service_account}"
+    return any(binding.get("role") == "roles/run.invoker"
+               and binding.get("condition") is None
+               and principal in binding.get("members", [])
+               for binding in policy.get("bindings", [])
+               if isinstance(binding, dict))
+
+
+def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflow):
+    """Bind manifest pins to the fixed preparation and promotion callers."""
+    prepare_refs = re.findall(
+        r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
+        prepare_workflow)
+    prepare_inputs = re.findall(
+        r"^\s+controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+    promote_refs = re.findall(
+        r"clasflo-release-controller/\.github/workflows/promote\.yml@([0-9a-f]{40})",
+        promote_workflow)
+    promote_inputs = re.findall(
+        r"^\s+controller_sha: ([0-9a-f]{40})$", promote_workflow, re.MULTILINE)
+    promoter_inputs = re.findall(
+        r"^\s+promotion_controller_sha: ([0-9a-f]{40})$",
+        prepare_workflow, re.MULTILINE)
+    if (len(prepare_refs) != 1 or len(prepare_inputs) != 1
+            or prepare_refs[0] != prepare_inputs[0]
+            or manifest.get("controller_sha") != prepare_refs[0]):
+        raise ValueError("fixed preparation workflow does not match the manifest preparation controller")
+    if (len(promote_refs) != 1 or len(promote_inputs) != 1
+            or promote_refs[0] != promote_inputs[0]
+            or manifest.get("promotion_controller_sha") != promote_refs[0]):
+        raise ValueError("fixed promotion workflow does not match the manifest promotion controller")
+    if promoter_inputs != [promote_refs[0]]:
+        raise ValueError("preparation workflow does not pin the fixed promotion controller")
+    if "cloud_project_number:" not in promote_workflow:
+        raise ValueError("fixed promotion workflow is missing the Cloud project number input")
 
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
     """Accept only the named human's merge of the exact, fresh candidate commit."""
@@ -465,9 +551,16 @@ def check_emergency_stop(value):
         raise ValueError("emergency stop is active; promotion is disabled")
 
 
-def verify_freshness(source_sha, main_first_parent_sha):
-    if source_sha != main_first_parent_sha:
+def verify_freshness(source_sha, main_first_parent_sha, repo_root=None):
+    if source_sha == main_first_parent_sha:
+        return
+    if repo_root is None or not SHA_RE.fullmatch(source_sha or "") or not SHA_RE.fullmatch(main_first_parent_sha or ""):
         raise ValueError("candidate is stale: main advanced after the exact source commit was selected")
+    run_git(repo_root, "merge-base", "--is-ancestor", source_sha, main_first_parent_sha)
+    changed = run_git(repo_root, "diff", "--name-only", source_sha, main_first_parent_sha).stdout.decode().splitlines()
+    if any(not (path.startswith(".release/candidates/") and path.endswith(".json"))
+           for path in changed):
+        raise ValueError("candidate is stale: application or release-control files changed after source selection")
 
 
 def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, image):

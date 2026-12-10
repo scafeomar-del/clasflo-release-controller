@@ -163,11 +163,12 @@ def main():
              "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker",
              "--source-uri", resolved_source_uri], timeout=600)
         manifest = {
-            "format": "clasflo-release-candidate/v1", "source_sha": source_sha,
+            "format": "clasflo-release-candidate/v2", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,
             "source_archive_sha256": archive_hash, "source_uri": source_uri,
             "build_id": build_id, "image_uri": image_uri, "image_digest": digest,
             "provenance_verified": True, "controller_sha": os.environ["CONTROLLER_SHA"],
+            "promotion_controller_sha": os.environ["PROMOTION_CONTROLLER_SHA"],
             "prepared_seconds": round(time.monotonic() - started, 3),
             "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }

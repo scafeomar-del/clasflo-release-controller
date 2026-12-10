@@ -21,6 +21,10 @@ from release_controller import (
     verify_build_record,
     select_build_record,
     verify_human_authorization,
+    fetch_merged_pr_for_commit,
+    verify_manifest_controller_pins,
+    has_preconfigured_service_invoker,
+    validate_candidate_workflow_pins,
     verify_freshness,
     check_emergency_stop,
     restore_traffic,
@@ -51,7 +55,7 @@ BUILD_STEPS = [
 class ReleaseControllerTests(unittest.TestCase):
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
-            "format": "clasflo-release-candidate/v1",
+            "format": "clasflo-release-candidate/v2",
             "source_sha": SOURCE_SHA,
             "schema_baseline_sha": "d" * 40,
             "schema": {"baseline_sha": "d" * 40, "candidate_sha": SOURCE_SHA,
@@ -62,6 +66,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "image_digest": DIGEST,
             "build_id": BUILD_ID,
             "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
             "provenance_verified": True,
             "prepared_at_utc": "2026-12-09T20:43:20Z",
             "prepared_seconds": 1.25,
@@ -113,11 +118,18 @@ class ReleaseControllerTests(unittest.TestCase):
             git("config", "user.email", "candidate-test@example.invalid")
             workflow = root / ".github/workflows/promote-release-candidate.yml"
             workflow.parent.mkdir(parents=True)
+            prepare_path = root / ".github/workflows/prepare-release-candidate.yml"
+            prepare_sha = "d" * 40
             controller_sha = "e" * 40
+            prepare_path.write_text(
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prepare_sha}\n"
+                f"      controller_sha: {prepare_sha}\n"
+                f"      promotion_controller_sha: {controller_sha}\n",
+                encoding="utf-8")
             workflow.write_text(
                 f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
                 f"      controller_sha: {controller_sha}\n"
-                "      cloud_project_number: ${{ fromJSON(vars.CLASFLO_TRIAL_RELEASE_CONFIG).cloud_project_number }}\n",
+                "      cloud_project_number: configured\n",
                 encoding="utf-8")
             git("add", ".")
             git("commit", "-m", "fixed promotion workflow")
@@ -125,7 +137,7 @@ class ReleaseControllerTests(unittest.TestCase):
             git("remote", "add", "origin", str(bare))
             git("push", "-u", "origin", "HEAD:main")
             manifest = {
-                "format": "clasflo-release-candidate/v1",
+                "format": "clasflo-release-candidate/v2",
                 "source_sha": source_sha,
                 "schema_baseline_sha": "d" * 40,
                 "schema": {"baseline_sha": "d" * 40, "candidate_sha": source_sha,
@@ -135,7 +147,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "image_uri": IMAGE_URI,
                 "image_digest": DIGEST,
                 "build_id": BUILD_ID,
-                "controller_sha": controller_sha,
+                "controller_sha": "d" * 40,
+                "promotion_controller_sha": controller_sha,
                 "provenance_verified": True,
                 "prepared_at_utc": "2026-12-09T20:43:20Z",
                 "prepared_seconds": 1.25,
@@ -568,6 +581,92 @@ class ReleaseControllerTests(unittest.TestCase):
                                        build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
                                        source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
                                        source_uri=SOURCE_URI)
+
+
+    def test_human_authorization_fetches_merger_from_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "2026-12-10T00:01:48Z",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        full = {**associated, "merged_by": {"type": "User", "id": 279347726},
+                "head": {"repo": {"full_name": "owner/app"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/app"}}}
+        calls = []
+
+        def gh_api(path):
+            calls.append(path)
+            return [associated] if path.endswith("/pulls") else full
+
+        pr = fetch_merged_pr_for_commit("owner/app", commit, gh_api)
+        verify_human_authorization(pr, allowed_actor_id="279347726",
+                                   commit_sha=commit, source_sha="a" * 40)
+        self.assertEqual(pr["merged_by"]["id"], 279347726)
+        self.assertEqual(calls, [
+            f"repos/owner/app/commits/{commit}/pulls",
+            "repos/owner/app/pulls/580",
+        ])
+
+    def test_human_authorization_rejects_mismatched_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "now",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        calls = iter([[associated], {**associated, "merge_commit_sha": "e" * 40}])
+        with self.assertRaisesRegex(ValueError, "full candidate PR record"):
+            fetch_merged_pr_for_commit("owner/app", commit, lambda _: next(calls))
+
+    def test_manifest_separates_preparation_and_promotion_controller_pins(self):
+        manifest = {"controller_sha": "a" * 40,
+                    "promotion_controller_sha": "b" * 40}
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=["a" * 40, "c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "preparation controller"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "pinned promoter"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["a" * 40], promotion_sha="d" * 40)
+
+    def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
+        manifest = {"controller_sha": "a" * 40,
+                    "promotion_controller_sha": "b" * 40}
+        nl = os.linesep
+        prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
+                   + "a" * 40 + nl + "      controller_sha: " + "a" * 40
+                   + nl + "      promotion_controller_sha: " + "b" * 40 + nl)
+        promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
+                   + "b" * 40 + nl + "      controller_sha: " + "b" * 40
+                   + nl + "      cloud_project_number: configured" + nl)
+        validate_candidate_workflow_pins(manifest, prepare, promote)
+        with self.assertRaisesRegex(ValueError, "preparation workflow"):
+            validate_candidate_workflow_pins(
+                manifest, prepare.replace("b" * 40, "c" * 40), promote)
+
+    def test_service_invoker_must_be_preconfigured_unconditionally(self):
+        policy = {"bindings": [{"role": "roles/run.invoker",
+                               "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"]}]}
+        self.assertTrue(has_preconfigured_service_invoker(
+            policy, "promoter@example.iam.gserviceaccount.com"))
+        self.assertFalse(has_preconfigured_service_invoker(
+            policy, "another@example.iam.gserviceaccount.com"))
+        conditional = {"bindings": [{"role": "roles/run.invoker",
+                                     "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"],
+                                     "condition": {"expression": "true"}}]}
+        self.assertFalse(has_preconfigured_service_invoker(
+            conditional, "promoter@example.iam.gserviceaccount.com"))
+
+    def test_freshness_allows_only_release_candidate_metadata_after_source(self):
+        (self.root / ".release/candidates").mkdir(parents=True)
+        (self.root / ".release/candidates/example.json").write_text("{}\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "release metadata only")
+        metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, metadata_commit, self.root)
+
+        (self.root / "README.md").write_text("application changed\n", encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "application change")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, changed_commit, self.root)
 
 
 if __name__ == "__main__":
