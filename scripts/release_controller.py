@@ -482,6 +482,18 @@ def verify_manifest_controller_pins(manifest, *, preparation_shas, promotion_sha
         raise ValueError("candidate manifest promotion controller revision differs from the pinned promoter")
 
 
+def has_preconfigured_service_invoker(policy, service_account):
+    """Require an existing unconditional service-scoped invoker binding."""
+    if not isinstance(policy, dict) or not isinstance(service_account, str):
+        return False
+    principal = f"serviceAccount:{service_account}"
+    return any(binding.get("role") == "roles/run.invoker"
+               and binding.get("condition") is None
+               and principal in binding.get("members", [])
+               for binding in policy.get("bindings", [])
+               if isinstance(binding, dict))
+
+
 def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflow):
     """Bind manifest pins to the fixed preparation and promotion callers."""
     prepare_refs = re.findall(
