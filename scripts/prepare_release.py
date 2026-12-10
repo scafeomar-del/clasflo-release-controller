@@ -10,7 +10,8 @@ import tarfile
 import tempfile
 import time
 
-from release_controller import (schema_check, validate_candidate_manifest,
+from release_controller import (schema_check, validate_schema_result,
+                                validate_candidate_manifest,
                                 verify_artifact_provenance, verify_build_record,
                                 reject_duplicate_candidate, select_build_record)
 
@@ -65,6 +66,8 @@ def main():
             baseline, source_sha, repo, evidence,
             os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
         )
+        manifest_evidence = evidence if source_result["migration_changes"] else None
+        validate_schema_result(source_result, baseline, source_sha, manifest_evidence)
         archive_path = tmp / "source.tar.gz"
         archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
                                        check=True, capture_output=True, timeout=120).stdout
@@ -165,6 +168,7 @@ def main():
         manifest = {
             "format": "clasflo-release-candidate/v2", "source_sha": source_sha,
             "schema_baseline_sha": baseline, "schema": source_result,
+            "schema_evidence": manifest_evidence,
             "source_archive_sha256": archive_hash, "source_uri": source_uri,
             "build_id": build_id, "image_uri": image_uri, "image_digest": digest,
             "provenance_verified": True, "controller_sha": os.environ["CONTROLLER_SHA"],

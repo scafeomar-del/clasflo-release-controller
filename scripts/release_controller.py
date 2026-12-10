@@ -132,7 +132,8 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
         changes = migration_changes(baseline_sha, candidate_sha, repo_root)
         if not changes:
             return {"compatible": True, "baseline_sha": baseline_sha,
-                    "candidate_sha": candidate_sha, "migration_changes": []}
+                    "candidate_sha": candidate_sha, "migration_changes": [],
+                    "verified_migrations": []}
         verified = verify_schema_evidence(
             changes, candidate_sha, repo_root, evidence,
             github_token=github_token, repo_full_name=repo_full_name,
@@ -144,6 +145,99 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
         import sys
         print(f"Schema evidence verification failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise
+
+
+def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
+    """Bind manifest migration changes to evidence verified against GitHub."""
+    expected_keys = {
+        "compatible", "baseline_sha", "candidate_sha", "migration_changes",
+        "verified_migrations",
+    }
+    if not isinstance(schema, dict) or set(schema) != expected_keys:
+        raise ValueError("candidate schema record has an unexpected structure")
+    if (schema.get("compatible") is not True
+            or schema.get("baseline_sha") != baseline_sha
+            or schema.get("candidate_sha") != candidate_sha
+            or not SHA_RE.fullmatch(baseline_sha or "")
+            or not SHA_RE.fullmatch(candidate_sha or "")):
+        raise ValueError("candidate schema record is not bound to the exact baseline and source")
+    changes = schema.get("migration_changes")
+    verified = schema.get("verified_migrations")
+    if not isinstance(changes, list) or not isinstance(verified, list):
+        raise ValueError("candidate schema migration records are invalid")
+    if not changes:
+        if verified or evidence is not None:
+            raise ValueError("schema evidence was supplied without migration changes")
+        return schema
+
+    evidence_keys = {
+        "independent_verification", "candidate_sha", "verified_migrations", "verification",
+    }
+    if not isinstance(evidence, dict) or not evidence_keys.issubset(evidence):
+        raise ValueError("candidate schema changes have no complete independent evidence")
+    if evidence.get("independent_verification") is not True or evidence.get("candidate_sha") != candidate_sha:
+        raise ValueError("candidate schema evidence is not bound to the exact source")
+    evidence_rows = evidence.get("verified_migrations")
+    if (not isinstance(evidence_rows, list) or len(changes) != len(verified)
+            or len(changes) != len(evidence_rows)):
+        raise ValueError("candidate schema evidence is incomplete")
+    for change, result_row, evidence_row in zip(changes, verified, evidence_rows):
+        if (not isinstance(change, dict) or set(change) != {"status", "path"}
+                or change.get("status") != "A"):
+            raise ValueError("only new migration files can be represented as verified schema changes")
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql", change.get("path", ""))
+        if not match:
+            raise ValueError("candidate schema migration path is invalid")
+        if (not isinstance(result_row, dict)
+                or set(result_row) != {"path", "version", "name", "sha256"}
+                or result_row.get("path") != change["path"]
+                or result_row.get("version") != match.group(1)
+                or result_row.get("name") != match.group(2)
+                or not HEX_RE.fullmatch(result_row.get("sha256", ""))):
+            raise ValueError("verified schema migration does not match its exact path and hash")
+        if (not isinstance(evidence_row, dict)
+                or set(evidence_row) != {"version", "name", "path", "source_commit", "sha256"}
+                or evidence_row.get("version") != result_row["version"]
+                or evidence_row.get("name") != result_row["name"]
+                or evidence_row.get("path") != result_row["path"]
+                or evidence_row.get("source_commit") != candidate_sha
+                or evidence_row.get("sha256") != result_row["sha256"]):
+            raise ValueError("independent migration evidence does not match the verified candidate source")
+    verification = evidence.get("verification")
+    verification_keys = {
+        "run_id", "head_sha", "run_attempt", "event", "workflow_id", "workflow_path",
+        "repository_id", "actor_id", "artifact_id", "artifact_name", "artifact_digest",
+    }
+    if (not isinstance(verification, dict)
+            or not verification_keys.issubset(verification)
+            or verification.get("head_sha") != candidate_sha):
+        raise ValueError("candidate schema evidence verification metadata is incomplete")
+    if (type(verification.get("run_id")) is not int
+            or type(verification.get("artifact_id")) is not int
+            or type(verification.get("run_attempt")) is not int
+            or type(verification.get("workflow_id")) is not int
+            or not SHA_RE.fullmatch(verification.get("head_sha", ""))
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", verification.get("artifact_digest", ""))
+            or not all(isinstance(verification.get(key), str) and verification[key]
+                       for key in ("event", "workflow_path", "artifact_name"))
+            or not all(str(verification.get(key, "")).isdigit()
+                       for key in ("repository_id", "actor_id"))):
+        raise ValueError("candidate schema evidence verification metadata is invalid")
+    return schema
+
+
+def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_name):
+    """Reauthenticate the migration test artifact and hashes immediately before promotion."""
+    validate_candidate_manifest(manifest)
+    baseline = manifest["schema_baseline_sha"]
+    candidate = manifest["source_sha"]
+    evidence = manifest["schema_evidence"]
+    actual = schema_check(baseline, candidate, repo_root, evidence,
+                          github_token=github_token, repo_full_name=repo_full_name)
+    validate_schema_result(actual, baseline, candidate, evidence)
+    if actual != manifest["schema"]:
+        raise ValueError("candidate schema evidence does not match the exact approved source")
+    return actual
 
 
 def _github_get_json(url, token):
@@ -252,6 +346,9 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
         raise ValueError("schema changes need independently verified migration evidence")
     if evidence.get("candidate_sha") != candidate_sha:
         raise ValueError("schema evidence candidate commit differs from the exact selected commit")
+    verification = evidence.get("verification")
+    if not isinstance(verification, dict) or verification.get("head_sha") != candidate_sha:
+        raise ValueError("migration verification run is not tied to the exact selected source")
     records = evidence.get("verified_migrations")
     if not isinstance(records, list):
         raise ValueError("schema evidence is missing exact candidate migration records")
@@ -423,7 +520,7 @@ def validate_candidate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise ValueError("release candidate manifest is not an object")
     allowed_fields = {
-        "format", "source_sha", "schema_baseline_sha", "schema", "source_uri",
+        "format", "source_sha", "schema_baseline_sha", "schema", "schema_evidence", "source_uri",
         "source_archive_sha256", "image_uri", "image_digest", "build_id",
         "controller_sha", "promotion_controller_sha", "provenance_verified", "prepared_at_utc", "prepared_seconds",
     }
@@ -450,13 +547,8 @@ def validate_candidate_manifest(manifest):
     if manifest.get("provenance_verified") is not True:
         raise ValueError("candidate manifest provenance was not verified")
     schema = manifest.get("schema")
-    if (not isinstance(schema, dict) or
-            set(schema) != {"baseline_sha", "candidate_sha", "compatible", "migration_changes"} or
-            schema.get("compatible") is not True or
-            schema.get("candidate_sha") != manifest["source_sha"] or
-            schema.get("baseline_sha") != manifest["schema_baseline_sha"] or
-            schema.get("migration_changes") != []):
-        raise ValueError("candidate manifest schema evidence does not match the exact compatible source")
+    validate_schema_result(schema, manifest["schema_baseline_sha"], manifest["source_sha"],
+                           manifest["schema_evidence"])
     return manifest
 
 
