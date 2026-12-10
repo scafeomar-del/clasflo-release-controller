@@ -122,14 +122,14 @@ class ReleaseControllerTests(unittest.TestCase):
             prepare_sha = "d" * 40
             controller_sha = "e" * 40
             prepare_path.write_text(
-                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prepare_sha}\\n"
-                f"      controller_sha: {prepare_sha}\\n"
-                f"      promotion_controller_sha: {controller_sha}\\n",
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prepare_sha}\n"
+                f"      controller_sha: {prepare_sha}\n"
+                f"      promotion_controller_sha: {controller_sha}\n",
                 encoding="utf-8")
             workflow.write_text(
-                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\\n"
-                f"      controller_sha: {controller_sha}\\n"
-                "      cloud_project_number: configured\\n",
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
+                f"      controller_sha: {controller_sha}\n"
+                "      cloud_project_number: configured\n",
                 encoding="utf-8")
             git("add", ".")
             git("commit", "-m", "fixed promotion workflow")
