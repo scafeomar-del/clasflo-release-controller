@@ -94,12 +94,13 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
         manifest = {"controller_sha": "a" * 40, "promotion_controller_sha": "b" * 40}
+        nl = os.linesep
         prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
-                   + "a" * 40 + chr(10) + "      controller_sha: " + "a" * 40
-                   + chr(10) + "      promotion_controller_sha: " + "b" * 40 + chr(10))
+                   + "a" * 40 + nl + "      controller_sha: " + "a" * 40
+                   + nl + "      promotion_controller_sha: " + "b" * 40 + nl)
         promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
-                   + "b" * 40 + chr(10) + "      controller_sha: " + "b" * 40
-                   + chr(10) + "      cloud_project_number: configured" + chr(10))
+                   + "b" * 40 + nl + "      controller_sha: " + "b" * 40
+                   + nl + "      cloud_project_number: configured" + nl)
         validate_candidate_workflow_pins(manifest, prepare, promote)
         with self.assertRaisesRegex(ValueError, "preparation workflow"):
             validate_candidate_workflow_pins(
