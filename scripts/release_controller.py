@@ -497,17 +497,17 @@ def has_preconfigured_service_invoker(policy, service_account):
 def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflow):
     """Bind manifest pins to the fixed preparation and promotion callers."""
     prepare_refs = re.findall(
-        r"clasflo-release-controller/\\.github/workflows/prepare\\.yml@([0-9a-f]{40})",
+        r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
         prepare_workflow)
     prepare_inputs = re.findall(
-        r"^\\s+controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+        r"^\s+controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
     promote_refs = re.findall(
-        r"clasflo-release-controller/\\.github/workflows/promote\\.yml@([0-9a-f]{40})",
+        r"clasflo-release-controller/\.github/workflows/promote\.yml@([0-9a-f]{40})",
         promote_workflow)
     promote_inputs = re.findall(
-        r"^\\s+controller_sha: ([0-9a-f]{40})$", promote_workflow, re.MULTILINE)
+        r"^\s+controller_sha: ([0-9a-f]{40})$", promote_workflow, re.MULTILINE)
     promoter_inputs = re.findall(
-        r"^\\s+promotion_controller_sha: ([0-9a-f]{40})$",
+        r"^\s+promotion_controller_sha: ([0-9a-f]{40})$",
         prepare_workflow, re.MULTILINE)
     if (len(prepare_refs) != 1 or len(prepare_inputs) != 1
             or prepare_refs[0] != prepare_inputs[0]
@@ -521,7 +521,6 @@ def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflo
         raise ValueError("preparation workflow does not pin the fixed promotion controller")
     if "cloud_project_number:" not in promote_workflow:
         raise ValueError("fixed promotion workflow is missing the Cloud project number input")
-
 
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
     """Accept only the named human's merge of the exact, fresh candidate commit."""
