@@ -22,7 +22,8 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
                                has_preconfigured_service_invoker, find_resumable_candidate_url,
-                               validate_health_probe_token)
+                               validate_health_probe_token,
+                               validate_production_candidate_workflow_pins)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -31,9 +32,125 @@ def run(args, *, capture=True, timeout=900, env=None):
     return result.stdout if capture else ""
 
 
+def verify_production_candidate_only():
+    """Revalidate a production manifest and image without deploying or routing."""
+    repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
+    current_main_sha = os.environ["GITHUB_SHA"]
+    commit = os.environ.get("EXPECTED_CANDIDATE_MANIFEST_COMMIT_SHA", "")
+    source_sha = os.environ.get("EXPECTED_CANDIDATE_SOURCE_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit("exact production candidate source and manifest merge SHAs are required")
+    try:
+        run(["git", "merge-base", "--is-ancestor", commit, current_main_sha])
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit("the approved production manifest is not an ancestor of current main") from exc
+    try:
+        pr = fetch_merged_pr_for_commit(
+            repo_name, commit, lambda api_path: json.loads(run(["gh", "api", api_path])))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
+    try:
+        manifest_path = validate_candidate_pr_paths(
+            changed, source_sha, environment="production")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    manifest = json.loads(run(["git", "show", f"{commit}:{manifest_path}"]))
+    validate_candidate_manifest(manifest)
+    candidate_parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
+    try:
+        verify_human_authorization(
+            pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+            commit_sha=commit, source_sha=candidate_parent)
+        verify_freshness(manifest["source_sha"], current_main_sha, repo_root=".",
+                         approved_controller_sha=manifest["promotion_controller_sha"])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if manifest["source_sha"] != source_sha:
+        raise SystemExit("production candidate manifest source SHA does not match approval")
+    current_manifest = run(["git", "show", f"{current_main_sha}:{manifest_path}"])
+    if hashlib.sha256(current_manifest.encode("utf-8")).hexdigest() != hashlib.sha256(
+            run(["git", "show", f"{commit}:{manifest_path}"]).encode("utf-8")).hexdigest():
+        raise SystemExit("approved production manifest changed after its human approval")
+    controller_sha = os.environ["CONTROLLER_SHA"]
+    try:
+        prep_shas = json.loads(os.environ["PREPARATION_CONTROLLER_SHAS_JSON"])
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=prep_shas, promotion_sha=controller_sha)
+        prepare_workflow = run(["git", "show", f"{commit}:.github/workflows/prepare-production-release-candidate.yml"])
+        release_workflow = run(["git", "show", f"{commit}:.github/workflows/clasflo-cloud-run-release.yml"])
+        validate_production_candidate_workflow_pins(manifest, prepare_workflow, release_workflow)
+        reverify_manifest_schema(
+            manifest, repo_root=".", github_token=os.environ.get("GH_TOKEN"),
+            repo_full_name=repo_name,
+            expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
+            expected_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+        )
+    except (KeyError, json.JSONDecodeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    project = os.environ["CLOUD_PROJECT"]
+    project_number = os.environ["CLOUD_PROJECT_NUMBER"]
+    region = os.environ["CLOUD_REGION"]
+    image_uri = manifest["image_uri"]
+    if not project_number.isdigit():
+        raise SystemExit("Cloud project number is invalid")
+    expected_prefix = f"{region}-docker.pkg.dev/{project}/{os.environ['ARTIFACT_REPOSITORY']}/"
+    if not image_uri.startswith(expected_prefix):
+        raise SystemExit("candidate image is outside the production Artifact Registry")
+    if not manifest["source_uri"].startswith("gs://"):
+        raise SystemExit("candidate source archive URI is invalid")
+
+    with tempfile.TemporaryDirectory(prefix="clasflo-prod-candidate-verify-") as td:
+        archive_path = pathlib.Path(td) / "source.tar.gz"
+        run(["gcloud", "storage", "cp", manifest["source_uri"], str(archive_path)])
+        archive_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        if archive_hash != manifest["source_archive_sha256"]:
+            raise SystemExit("source archive no longer matches the production candidate manifest")
+        builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
+                                 "--region", region, "--limit", "100", "--format=json"]))
+        try:
+            build = select_build_record(
+                builds, build_id=manifest["build_id"], source_sha=source_sha,
+                source_archive_sha256=archive_hash)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        resolved_source_uri = verify_build_record(
+            build, build_id=manifest["build_id"], image_uri=image_uri,
+            digest=manifest["image_digest"], source_sha=source_sha,
+            source_archive_sha256=archive_hash, source_uri=manifest["source_uri"])
+        image = f"{image_uri}@{manifest['image_digest']}"
+        provenance = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
+                                     image, "--project", project, "--show-provenance", "--format=json"]))
+        payload = slsa_verifier_compatible_payload(
+            provenance, image_uri=image_uri, digest=manifest["image_digest"],
+            build_id=manifest["build_id"], project_id=project, project_number=project_number,
+            region=region, source_sha=source_sha,
+            source_archive_sha256=archive_hash, source_uri=manifest["source_uri"],
+            resolved_source_uri=resolved_source_uri)
+        provenance_path = pathlib.Path(td) / "provenance.json"
+        provenance_path.write_text(json.dumps(payload), encoding="utf-8")
+        bin_dir = pathlib.Path(td) / "bin"
+        bin_dir.mkdir()
+        run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],
+            env=dict(os.environ, GOBIN=str(bin_dir)), timeout=600)
+        run([str(bin_dir / "slsa-verifier"), "verify-image", image,
+             "--provenance-path", str(provenance_path), "--source-uri", resolved_source_uri,
+             "--builder-id=https://cloudbuild.googleapis.com/GoogleHostedWorker"], timeout=600)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write(f"image={image}\n")
+    print(f"PRODUCTION CANDIDATE VERIFIED: source={source_sha}; immutable digest and SLSA provenance passed")
+
+
 def main():
     started = time.monotonic()
     check_emergency_stop(os.environ.get("EMERGENCY_STOP", "false"))
+    if (os.environ.get("CANDIDATE_ENVIRONMENT", "isolated") == "production"
+            and os.environ.get("VERIFY_ONLY", "false").lower() == "true"):
+        verify_production_candidate_only()
+        return
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
     gh_api = lambda api_path: json.loads(run(["gh", "api", api_path]))
