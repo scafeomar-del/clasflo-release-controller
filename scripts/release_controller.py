@@ -999,9 +999,15 @@ def validate_candidate_manifest(manifest):
     return manifest
 
 
-def validate_candidate_pr_paths(paths, source_sha):
-    """Require a metadata-only PR with exactly one manifest for the selected source."""
-    expected = f".release/candidates/{source_sha}.json"
+def validate_candidate_pr_paths(paths, source_sha, *, environment="isolated"):
+    """Require one manifest in the environment-specific candidate namespace."""
+    directories = {
+        "isolated": ".release/candidates",
+        "production": ".release/production-candidates",
+    }
+    if environment not in directories:
+        raise ValueError("candidate environment is not authorized")
+    expected = f"{directories[environment]}/{source_sha}.json"
     if paths != [expected]:
         raise ValueError("candidate PR must contain only the exact immutable release manifest")
     return expected
@@ -1256,6 +1262,42 @@ def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflo
     if "cloud_project_number:" not in promote_workflow:
         raise ValueError("fixed promotion workflow is missing the Cloud project number input")
 
+
+def validate_production_candidate_workflow_pins(manifest, prepare_workflow, release_workflow):
+    """Bind production candidates to production-only preparation and release callers."""
+    prepare_refs = re.findall(
+        r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
+        prepare_workflow)
+    prepare_inputs = re.findall(
+        r"^\s+controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+    promotion_inputs = re.findall(
+        r"^\s+promotion_controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+    release_pins = re.findall(
+        r"^\s+CONTROLLER_SHA: ([0-9a-f]{40})$", release_workflow, re.MULTILINE)
+    if (len(prepare_refs) != 1 or len(prepare_inputs) != 1
+            or prepare_refs[0] != prepare_inputs[0]
+            or manifest.get("controller_sha") != prepare_refs[0]):
+        raise ValueError("production preparation workflow does not match the manifest controller")
+    if (promotion_inputs != [prepare_refs[0]] or release_pins != [prepare_refs[0]]
+            or manifest.get("promotion_controller_sha") != prepare_refs[0]):
+        raise ValueError("production release workflow does not match the manifest promotion controller")
+    if not re.search(r"^\s+candidate_environment: production\s*$", prepare_workflow, re.MULTILINE):
+        raise ValueError("production preparation workflow is not using the production candidate namespace")
+    if "candidate_manifest_commit_sha:" not in release_workflow:
+        raise ValueError("production release workflow is missing its exact manifest commit input")
+    if "candidate_source_sha:" not in release_workflow:
+        raise ValueError("production release workflow is missing its exact source SHA input")
+    required_release_contract = (
+        "workflow_dispatch:", "mode:", "confirm_cutover:",
+        "environment: clasflo-production", "VERIFY_ONLY: 'true'",
+        "promote_release.py", "CLASFLO_RELEASE_ENABLED",
+    )
+    if any(value not in release_workflow for value in required_release_contract):
+        raise ValueError("production promotion workflow is missing an explicit guarded release requirement")
+    if (".release/candidates/" in release_workflow
+            or "promote-release-candidate.yml" in release_workflow):
+        raise ValueError("production promotion workflow references the isolated candidate path")
+
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
     """Accept only the named human's merge of the exact, fresh candidate commit."""
     if not isinstance(pr, dict) or not pr.get("merged_at"):
@@ -1293,7 +1335,8 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
     run_git(repo_root, "merge-base", "--is-ancestor", source_sha, main_first_parent_sha)
     changed = run_git(repo_root, "diff", "--name-only", source_sha, main_first_parent_sha).stdout.decode().splitlines()
     metadata_paths = [path for path in changed
-                      if path.startswith(".release/candidates/") and path.endswith(".json")]
+                      if path.startswith((".release/candidates/", ".release/production-candidates/"))
+                      and path.endswith(".json")]
     workflow_paths = [path for path in changed if path in RELEASE_WORKFLOW_PIN_FILES]
     if len(metadata_paths) == len(changed):
         return

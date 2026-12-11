@@ -207,7 +207,11 @@ def main():
             "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         validate_candidate_manifest(manifest)
-        candidate_dir = repo / ".release" / "candidates"
+        candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
+        if candidate_environment not in {"isolated", "production"}:
+            raise SystemExit("candidate environment is not authorized")
+        candidate_directory = "candidates" if candidate_environment == "isolated" else "production-candidates"
+        candidate_dir = repo / ".release" / candidate_directory
         candidate_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = candidate_dir / f"{source_sha}.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

@@ -34,6 +34,7 @@ from release_controller import (
     verify_manifest_controller_pins,
     has_preconfigured_service_invoker,
     validate_candidate_workflow_pins,
+    validate_production_candidate_workflow_pins,
     verify_freshness,
     check_emergency_stop,
     restore_traffic,
@@ -99,6 +100,16 @@ BUILD_STEPS = [
 
 
 class ReleaseControllerTests(unittest.TestCase):
+    @patch.object(promote_release, "run")
+    @patch.object(promote_release, "verify_production_candidate_only")
+    @patch.object(promote_release, "check_emergency_stop")
+    def test_production_verify_only_returns_before_isolated_promotion(self, stop, verify, run):
+        with patch.dict(os.environ, {"CANDIDATE_ENVIRONMENT": "production", "VERIFY_ONLY": "true"}):
+            promote_release.main()
+        stop.assert_called_once()
+        verify.assert_called_once()
+        run.assert_not_called()
+
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
             "format": "clasflo-release-candidate/v2",
@@ -134,6 +145,63 @@ class ReleaseControllerTests(unittest.TestCase):
                       [f".release/candidates/{'b' * 40}.json"]):
             with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "only the exact"):
                 validate_candidate_pr_paths(paths, source)
+
+    def test_candidate_manifest_namespaces_are_disjoint(self):
+        source = "a" * 40
+        production = f".release/production-candidates/{source}.json"
+        isolated = f".release/candidates/{source}.json"
+        self.assertEqual(validate_candidate_pr_paths([production], source, environment="production"), production)
+        with self.assertRaisesRegex(ValueError, "only the exact"):
+            validate_candidate_pr_paths([isolated], source, environment="production")
+        with self.assertRaisesRegex(ValueError, "only the exact"):
+            validate_candidate_pr_paths([production], source, environment="isolated")
+        with self.assertRaisesRegex(ValueError, "not authorized"):
+            validate_candidate_pr_paths([production], source, environment="staging")
+
+    def test_production_candidate_pins_bind_both_workflows_to_controller(self):
+        controller = "1" * 40
+        manifest = {"controller_sha": controller, "promotion_controller_sha": controller}
+        prepare = f"""
+uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{controller}
+  controller_sha: {controller}
+  promotion_controller_sha: {controller}
+  candidate_environment: production
+"""
+        release = f"""
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+      confirm_cutover:
+  CONTROLLER_SHA: {controller}
+  candidate_source_sha: source
+  candidate_manifest_commit_sha: merge
+  environment: clasflo-production
+  CLASFLO_RELEASE_ENABLED: true
+  VERIFY_ONLY: 'true'
+  promote_release.py
+"""
+        validate_production_candidate_workflow_pins(manifest, prepare, release)
+        with self.assertRaisesRegex(ValueError, "production preparation workflow"):
+            validate_production_candidate_workflow_pins(
+                {**manifest, "controller_sha": "2" * 40}, prepare, release)
+        with self.assertRaisesRegex(ValueError, "release workflow"):
+            validate_production_candidate_workflow_pins(
+                {**manifest, "promotion_controller_sha": "2" * 40}, prepare, release)
+        with self.assertRaisesRegex(ValueError, "manifest commit input"):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, f"  CONTROLLER_SHA: {controller}\n"
+                "  candidate_source_sha: x\n  workflow_dispatch:\n  mode:\n"
+                "  confirm_cutover:\n  environment: clasflo-production\n"
+                "  CLASFLO_RELEASE_ENABLED: true\n  VERIFY_ONLY: 'true'\n"
+                "  promote_release.py")
+        with self.assertRaisesRegex(ValueError, "production candidate namespace"):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare.replace("candidate_environment: production", "candidate_environment: isolated"),
+                release)
+        with self.assertRaisesRegex(ValueError, "isolated candidate path"):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, release + "\npath: .release/candidates/abc.json")
 
     def test_candidate_script_reports_sanitized_git_push_error(self):
         error = subprocess.CalledProcessError(
@@ -1306,6 +1374,8 @@ class ReleaseControllerTests(unittest.TestCase):
     def test_freshness_allows_only_release_candidate_metadata_after_source(self):
         (self.root / ".release/candidates").mkdir(parents=True)
         (self.root / ".release/candidates/example.json").write_text("{}\n")
+        (self.root / ".release/production-candidates").mkdir(parents=True)
+        (self.root / ".release/production-candidates/example.json").write_text("{}\n")
         self.git("add", ".")
         self.git("commit", "-m", "release metadata only")
         metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()

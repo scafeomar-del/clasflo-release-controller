@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       operation: { type: string, required: true }
+      candidate_environment: { type: string, required: false, default: 'isolated' }
       controller_sha: { type: string, required: true }
       promotion_controller_sha: { type: string, required: true }
       source_sha: { type: string, required: true }
@@ -80,6 +81,12 @@ jobs:
           export MAIN_SHA
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import verify_freshness; import os; verify_freshness(os.environ["SOURCE_SHA"], os.environ["MAIN_SHA"], ".", approved_controller_sha=os.environ["APPROVED_CONTROLLER_SHA"])'
           PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", github_token=os.environ.get("GH_TOKEN"), repo_full_name=os.environ.get("GITHUB_REPOSITORY"), expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"], expected_actor_id=os.environ["EXPECTED_ACTOR_ID"]))'
+      - name: Validate candidate environment
+        env:
+          CANDIDATE_ENVIRONMENT: ${{ inputs.candidate_environment }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_ENVIRONMENT" == "isolated" || "$CANDIDATE_ENVIRONMENT" == "production" ]]
       - name: Run controller security tests
         run: PYTHONPATH=controller/scripts python3 -m unittest discover -s controller/scripts -p 'test_release_controller.py'
       - name: Classify risk and run focused checks
@@ -175,6 +182,7 @@ jobs:
         working-directory: source
         env:
           OPERATION: ${{ inputs.operation }}
+          CANDIDATE_ENVIRONMENT: ${{ inputs.candidate_environment }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           REUSE_BUILD_ID: ${{ inputs.reuse_build_id }}
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
@@ -197,11 +205,25 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: python3 ../controller/scripts/prepare_release.py
+      - name: Stage environment-specific manifest
+        working-directory: source
+        env:
+          CANDIDATE_ENVIRONMENT: ${{ inputs.candidate_environment }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_ENVIRONMENT" in
+            isolated) manifest_dir=".release/candidates" ;;
+            production) manifest_dir=".release/production-candidates" ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p candidate-manifest
+          cp "$manifest_dir/$SOURCE_SHA.json" "candidate-manifest/$SOURCE_SHA.json"
       - name: Upload the verified private candidate manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: clasflo-release-candidate-manifest
-          path: source/.release/candidates/${{ inputs.source_sha }}.json
+          path: source/candidate-manifest/${{ inputs.source_sha }}.json
           if-no-files-found: error
           retention-days: 1
 
@@ -243,4 +265,5 @@ jobs:
           MANIFEST_PATH: candidate/${{ inputs.source_sha }}.json
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_ENVIRONMENT: ${{ inputs.candidate_environment }}
         run: python3 controller/scripts/create_candidate_pr.py
