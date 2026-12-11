@@ -40,6 +40,10 @@ from release_controller import (
     reject_duplicate_candidate,
     validate_candidate_manifest,
     validate_candidate_pr_paths,
+    validate_recovery_pr_paths,
+    validate_recovery_manifest,
+    verify_recovery_freshness,
+    validate_current_promotion_workflow,
 )
 from prepare_release import cloud_build_options, discover_candidate_schema_evidence
 import promote_release
@@ -527,8 +531,23 @@ class ReleaseControllerTests(unittest.TestCase):
             "head": {"repo": {"full_name": "owner/repo"}},
             "merge_commit_sha": merge_commit,
         }
-        promoter = (f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{promotion_sha}\n"
-                    f"      controller_sha: {promotion_sha}\n      cloud_project_number: '123'")
+        promoter = ("name: Promote\non:\n  push:\n    branches: [main]\n    paths:\n"
+                    "      - '.release/candidates/*.json'\n      - '.release/recoveries/*.json'\n"
+                    "permissions:\n  contents: read\njobs:\n  promote:\n"
+                    "    permissions:\n      actions: read\n      contents: read\n"
+                    "      pull-requests: read\n      id-token: write\n"
+                    f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{promotion_sha}\n"
+                    "    with:\n"
+                    f"      controller_sha: {promotion_sha}\n"
+                    "      candidate_promotion_controller_shas_json: '[\"" + promotion_sha + "\"]'\n"
+                    "      allowed_repository_id: '100'\n      allowed_owner_id: '101'\n"
+                    "      allowed_actor_id: '279347726'\n      cloud_project_number: '123'\n"
+                    "      preparation_controller_shas_json: '[\"" + controller_sha + "\"]'\n"
+                    "      cloud_project: configured\n      cloud_region: configured\n"
+                    "      workload_identity_provider: configured\n      promote_service_account: configured\n"
+                    "      runtime_service_account: configured\n      trial_service: configured\n"
+                    "      schema_baseline_sha: configured\n      artifact_repository: configured\n"
+                    "      emergency_stop: false\n")
         archive = b"archive"
         calls = []
         cloud_mutations = []
@@ -540,6 +559,9 @@ class ReleaseControllerTests(unittest.TestCase):
             if args[:2] == ["git", "show"]:
                 if args[2].endswith(manifest_path):
                     return json.dumps(manifest)
+                if args[2].endswith("prepare-release-candidate.yml"):
+                    return (f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{controller_sha}\n"
+                            f"      controller_sha: {controller_sha}\n      promotion_controller_sha: {promotion_sha}\n")
                 return promoter
             if args[:2] == ["git", "rev-parse"]:
                 return candidate
@@ -586,8 +608,9 @@ class ReleaseControllerTests(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": "", "GH_TOKEN": "read-token",
             "ALLOWED_ACTOR_ID": "279347726", "CONTROLLER_SHA": promotion_sha,
             "PREPARATION_CONTROLLER_SHAS_JSON": json.dumps([controller_sha]),
+            "CANDIDATE_PROMOTION_CONTROLLER_SHAS_JSON": json.dumps([promotion_sha]),
             "SCHEMA_BASELINE_SHA": self.baseline, "CONTROLLER_DIR": ".",
-            "EXPECTED_REPOSITORY_ID": "100", "EXPECTED_ACTOR_ID": "200",
+            "EXPECTED_REPOSITORY_ID": "100", "EXPECTED_OWNER_ID": "101", "EXPECTED_ACTOR_ID": "200",
             "CLOUD_PROJECT": "isolated", "CLOUD_PROJECT_NUMBER": "123",
             "CLOUD_REGION": "us-east1", "ARTIFACT_REPOSITORY": "candidates",
             "TRIAL_SERVICE": "clasflo-release-prototype",
@@ -1291,6 +1314,137 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "application or release-control"):
             verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
                              approved_controller_sha=approved_sha)
+
+
+    def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
+        candidate_sha = "a" * 40
+        manifest_commit = "b" * 40
+        manifest_digest = "c" * 64
+        merged_at = "2026-12-11T06:00:00Z"
+        manifest = {
+            "source_sha": candidate_sha, "build_id": BUILD_ID, "image_digest": DIGEST,
+            "schema_baseline_sha": "d" * 40, "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
+        }
+        candidate_pr = {"number": 602, "merged_at": merged_at}
+        recovery = {
+            "format": "clasflo-release-recovery/v1",
+            "candidate_manifest_commit": manifest_commit,
+            "candidate_manifest_path": f".release/candidates/{candidate_sha}.json",
+            "candidate_manifest_sha256": manifest_digest,
+            "candidate_pr_number": 602, "candidate_pr_merged_at": merged_at,
+            "source_sha": candidate_sha, "build_id": BUILD_ID, "image_digest": DIGEST,
+            "schema_baseline_sha": manifest["schema_baseline_sha"],
+            "controller_sha": manifest["controller_sha"],
+            "promotion_controller_sha": manifest["promotion_controller_sha"],
+        }
+        validate_recovery_manifest(recovery, manifest, candidate_commit=manifest_commit,
+                                   candidate_manifest_sha256=manifest_digest, candidate_pr=candidate_pr)
+        for key, value in (("candidate_manifest_sha256", "0" * 64), ("image_digest", "sha256:" + "0" * 64),
+                           ("candidate_manifest_commit", "9" * 40), ("candidate_pr_number", 603)):
+            invalid = dict(recovery, **{key: value})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "does not match"):
+                validate_recovery_manifest(invalid, manifest, candidate_commit=manifest_commit,
+                                           candidate_manifest_sha256=manifest_digest, candidate_pr=candidate_pr)
+        with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+            validate_recovery_manifest(dict(recovery, unexpected=True), manifest,
+                                       candidate_commit=manifest_commit,
+                                       candidate_manifest_sha256=manifest_digest, candidate_pr=candidate_pr)
+
+    def test_recovery_pr_must_change_only_source_bound_metadata(self):
+        source_sha = "a" * 40
+        expected = f".release/recoveries/{source_sha}.json"
+        self.assertEqual(validate_recovery_pr_paths([expected], source_sha), expected)
+        with self.assertRaisesRegex(ValueError, "only the exact"):
+            validate_recovery_pr_paths([expected, "README.md"], source_sha)
+        with self.assertRaisesRegex(ValueError, "only the exact"):
+            validate_recovery_pr_paths([f".release/recoveries/{'b' * 40}.json"], source_sha)
+
+    def test_recovery_freshness_allows_only_metadata_and_exact_reviewed_caller_delta(self):
+        original_controller = "b" * 40
+        current_controller = "a" * 40
+        original = ("name: Promote\non:\n  push:\n    branches: [main]\n    paths:\n"
+                    "      - '.release/candidates/*.json'\npermissions:\n  contents: read\njobs:\n  promote:\n"
+                    "    permissions:\n      contents: read\n      pull-requests: read\n      id-token: write\n"
+                    f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{original_controller}\n"
+                    f"    with:\n      controller_sha: {original_controller}\n")
+        path = ".github/workflows/promote-release-candidate.yml"
+        (self.root / path).write_text(original, encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-m", "candidate with reviewed original caller")
+        source_sha = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        original_base = source_sha
+        current = original.replace(original_controller, current_controller)
+        current = current.replace("      - '.release/candidates/*.json'\n",
+                                  "      - '.release/candidates/*.json'\n      - '.release/recoveries/*.json'\n")
+        current = current.replace("    permissions:\n", "    permissions:\n      actions: read\n")
+        current += "      candidate_promotion_controller_shas_json: '[\"" + original_controller + "\"]'\n"
+        prepare_path = ".github/workflows/prepare-release-candidate.yml"
+        prepare_current = (self.root / prepare_path).read_text(encoding="utf-8").replace(
+            f"promotion_controller_sha: {original_controller}",
+            f"promotion_controller_sha: {current_controller}")
+        (self.root / prepare_path).write_text(prepare_current, encoding="utf-8")
+        (self.root / ".release/candidates").mkdir(parents=True, exist_ok=True)
+        (self.root / f".release/candidates/{source_sha}.json").write_text("{}\n")
+        (self.root / path).write_text(current, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "recovery workflow and metadata")
+        recovery_base = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        changed = verify_recovery_freshness(source_sha, original_base, recovery_base, self.root,
+                                            original_controller_sha=original_controller,
+                                            current_controller_sha=current_controller)
+        self.assertIn(path, changed)
+        (self.root / "README.md").write_text("unrelated application change\n", encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "unrelated application change")
+        with self.assertRaisesRegex(ValueError, "non-release source"):
+            verify_recovery_freshness(source_sha, original_base,
+                                      self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                                      original_controller_sha=original_controller,
+                                      current_controller_sha=current_controller)
+
+    def test_pinned_promoter_retains_main_push_and_exact_oidc_identity_guards(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")
+        for required in (
+            "github.repository_id == inputs.allowed_repository_id",
+            "github.repository_owner_id == inputs.allowed_owner_id",
+            "github.actor_id == inputs.allowed_actor_id",
+            "github.ref == 'refs/heads/main'", "github.event_name == 'push'",
+            "job_workflow_sha", "job_workflow_ref", "actions: read", "id-token: write",
+        ):
+            self.assertIn(required, workflow)
+
+    def test_current_promotion_caller_contract_rejects_permission_and_dispatch_drift(self):
+        current = "a" * 40
+        candidate = "b" * 40
+        workflow = ("name: Promote\non:\n  push:\n    branches: [main]\n    paths:\n"
+                    "      - '.release/candidates/*.json'\n      - '.release/recoveries/*.json'\n"
+                    "permissions:\n  contents: read\njobs:\n  promote:\n"
+                    "    permissions:\n      actions: read\n      contents: read\n"
+                    "      pull-requests: read\n      id-token: write\n"
+                    f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{current}\n"
+                    "    with:\n"
+                    f"      controller_sha: {current}\n      preparation_controller_shas_json: '[\"{candidate}\"]'\n"
+                    f"      candidate_promotion_controller_shas_json: '[\"{candidate}\"]'\n"
+                    "      allowed_repository_id: '100'\n      allowed_owner_id: '101'\n"
+                    "      allowed_actor_id: '102'\n      cloud_project: configured\n"
+                    "      cloud_project_number: '123'\n      cloud_region: configured\n"
+                    "      workload_identity_provider: configured\n      promote_service_account: configured\n"
+                    "      runtime_service_account: configured\n      trial_service: configured\n"
+                    "      schema_baseline_sha: configured\n      artifact_repository: configured\n"
+                    "      emergency_stop: false\n")
+        self.assertTrue(validate_current_promotion_workflow(
+            workflow, controller_sha=current, preparation_shas=[candidate], candidate_promotion_shas=[candidate],
+            repository_id="100", owner_id="101", actor_id="102"))
+        with self.assertRaisesRegex(ValueError, "permissions"):
+            validate_current_promotion_workflow(
+                workflow.replace("      actions: read\n", ""), controller_sha=current, preparation_shas=[candidate],
+                candidate_promotion_shas=[candidate], repository_id="100", owner_id="101", actor_id="102")
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            validate_current_promotion_workflow(
+                workflow.replace("on:\n", "on:\n  workflow_dispatch:\n"), controller_sha=current, preparation_shas=[candidate],
+                candidate_promotion_shas=[candidate], repository_id="100", owner_id="101", actor_id="102")
+
 
 
 if __name__ == "__main__":
