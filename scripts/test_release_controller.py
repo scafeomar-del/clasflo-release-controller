@@ -39,6 +39,9 @@ from release_controller import (
     validate_candidate_manifest,
     validate_candidate_pr_paths,
 )
+from prepare_release import cloud_build_options, discover_candidate_schema_evidence
+import promote_release
+from create_candidate_pr import run as candidate_run
 
 
 class PrepareWorkflowPermissionTests(unittest.TestCase):
@@ -53,10 +56,23 @@ class PrepareWorkflowPermissionTests(unittest.TestCase):
             permissions = job.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0]
             self.assertIn("      actions: read", permissions)
             self.assertIn("      pull-requests: read", permissions)
-from prepare_release import cloud_build_options
-import promote_release
-from create_candidate_pr import run as candidate_run
 
+    def test_prepare_evidence_discovery_passes_repository_root_and_trusted_identity(self):
+        repo = Path("/isolated/source")
+        env = {
+            "GH_TOKEN": "read-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "EXPECTED_REPOSITORY_ID": "1222379658",
+            "EXPECTED_ACTOR_ID": "279347726",
+        }
+        with patch("prepare_release.discover_schema_evidence", return_value={"ok": True}) as discover:
+            result = discover_candidate_schema_evidence("a" * 40, repo, env=env)
+
+        self.assertEqual(result, {"ok": True})
+        discover.assert_called_once_with(
+            "a" * 40, repo, "read-token", "owner/repo",
+            expected_repository_id="1222379658", expected_actor_id="279347726",
+        )
 
 MIGRATION = "supabase/migrations/20990101000000_trial.sql"
 SQL = b"create table public.trial (id uuid primary key);\n"

@@ -36,6 +36,16 @@ def run(args, *, cwd=None, capture=True, timeout=3600, env=None):
     return result.stdout if capture else ""
 
 
+def discover_candidate_schema_evidence(source_sha, repo, *, env=None):
+    """Retrieve trusted migration evidence for the selected source commit."""
+    env = os.environ if env is None else env
+    return discover_schema_evidence(
+        source_sha, repo, env.get("GH_TOKEN"), env.get("GITHUB_REPOSITORY"),
+        expected_repository_id=env["EXPECTED_REPOSITORY_ID"],
+        expected_actor_id=env["EXPECTED_ACTOR_ID"],
+    )
+
+
 def main():
     started = time.monotonic()
     repo = pathlib.Path.cwd()
@@ -65,11 +75,7 @@ def main():
         changes = migration_changes(baseline, source_sha, repo)
         evidence = None
         if changes:
-            evidence = discover_schema_evidence(
-                source_sha, os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
-                expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
-                expected_actor_id=os.environ["EXPECTED_ACTOR_ID"],
-            )
+            evidence = discover_candidate_schema_evidence(source_sha, repo)
         source_result = schema_check(
             baseline, source_sha, repo, evidence,
             os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
