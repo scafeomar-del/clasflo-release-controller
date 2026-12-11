@@ -248,6 +248,12 @@ def main():
         service_url = service_data.get("status", {}).get("url")
         if not service_url:
             raise SystemExit("Cloud Run did not return the service URL")
+        candidate_rows = [row for row in service_data.get("status", {}).get("traffic", [])
+                          if isinstance(row, dict) and row.get("tag") == "approved-candidate"]
+        if (len(candidate_rows) != 1 or not isinstance(candidate_rows[0].get("revisionName"), str)
+                or not candidate_rows[0].get("revisionName")):
+            raise SystemExit("Cloud Run did not identify the unique approved candidate revision")
+        candidate_revision_name = candidate_rows[0]["revisionName"]
         try:
             token = validate_health_probe_token(
                 os.environ.get("CANDIDATE_HEALTH_ID_TOKEN", ""),
@@ -261,7 +267,8 @@ def main():
                 raise SystemExit(f"candidate health probe returned HTTP {response.status}")
         try:
             run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
-                 "--region", region, "--to-latest=100", "--quiet"], capture=False, timeout=600)
+                 "--region", region, f"--to-revisions={candidate_revision_name}=100",
+                 "--quiet"], capture=False, timeout=600)
         except Exception:
             restore_traffic(run, prior_traffic, service, project, region)
             raise
