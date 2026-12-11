@@ -78,6 +78,8 @@ def main():
         reverify_manifest_schema(
             manifest, repo_root=".", github_token=os.environ.get("GH_TOKEN"),
             repo_full_name=repo_name,
+            expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
+            expected_actor_id=os.environ["EXPECTED_ACTOR_ID"],
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc

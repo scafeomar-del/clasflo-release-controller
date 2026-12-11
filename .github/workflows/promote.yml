@@ -33,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       id-token: write
@@ -99,6 +100,8 @@ jobs:
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
           ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository }}
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
           CONTROLLER_DIR: ../controller
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_SHA: ${{ github.sha }}

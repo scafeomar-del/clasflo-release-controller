@@ -8,7 +8,6 @@ on:
       promotion_controller_sha: { type: string, required: true }
       source_sha: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
-      schema_evidence_json: { type: string, required: false, default: '' }
       allowed_repository_id: { type: string, required: true }
       allowed_owner_id: { type: string, required: true }
       allowed_actor_id: { type: string, required: true }
@@ -68,14 +67,15 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
-          SCHEMA_EVIDENCE_JSON: ${{ inputs.schema_evidence_json }}
+          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$SOURCE_SHA" = "$(git -C ../main rev-parse HEAD)"
           git merge-base --is-ancestor "$SOURCE_SHA" "$(git -C ../main rev-parse HEAD)"
-          PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import json,os; e=json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", e, os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY")))'
+          PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", github_token=os.environ.get("GH_TOKEN"), repo_full_name=os.environ.get("GITHUB_REPOSITORY"), expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"], expected_actor_id=os.environ["EXPECTED_ACTOR_ID"]))'
       - name: Run controller security tests
         run: PYTHONPATH=controller/scripts python3 -m unittest discover -s controller/scripts -p 'test_release_controller.py'
       - name: Classify risk and run focused checks
@@ -172,7 +172,8 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
-          SCHEMA_EVIDENCE_JSON: ${{ inputs.schema_evidence_json }}
+          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
           GH_TOKEN: ${{ github.token }}
           CONTROLLER_SHA: ${{ inputs.controller_sha }}
           PROMOTION_CONTROLLER_SHA: ${{ inputs.promotion_controller_sha }}
