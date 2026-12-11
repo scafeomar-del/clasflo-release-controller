@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import zipfile
@@ -38,6 +39,20 @@ from release_controller import (
     validate_candidate_manifest,
     validate_candidate_pr_paths,
 )
+
+
+class PrepareWorkflowPermissionTests(unittest.TestCase):
+    def test_evidence_discovery_jobs_can_read_actions_and_pull_requests(self):
+        workflow = (Path(__file__).resolve().parent.parent /
+                    ".github/workflows/prepare.yml").read_text(encoding="utf-8")
+        for job_name in ("validate", "build"):
+            match = re.search(
+                rf"(?ms)^  {job_name}:\n(.*?)(?=^  [a-z_]+:\n|\Z)", workflow)
+            self.assertIsNotNone(match, f"missing {job_name} job")
+            job = match.group(1)
+            permissions = job.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0]
+            self.assertIn("      actions: read", permissions)
+            self.assertIn("      pull-requests: read", permissions)
 from prepare_release import cloud_build_options
 import promote_release
 from create_candidate_pr import run as candidate_run

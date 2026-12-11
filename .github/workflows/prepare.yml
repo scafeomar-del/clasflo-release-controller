@@ -40,6 +40,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - name: Checkout the exact selected application commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -110,6 +111,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
       id-token: write
     steps:
       - name: Checkout the exact selected application commit
