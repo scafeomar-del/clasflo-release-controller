@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -16,8 +17,11 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
                                reject_duplicate_candidate, select_build_record,
-                               validate_candidate_pr_paths, fetch_merged_pr_for_commit,
-                               verify_manifest_controller_pins, has_preconfigured_service_invoker)
+                               validate_candidate_pr_paths, validate_recovery_pr_paths,
+                               validate_recovery_manifest, validate_current_promotion_workflow,
+                               verify_recovery_freshness, validate_candidate_workflow_pins,
+                               fetch_merged_pr_for_commit, verify_manifest_controller_pins,
+                               has_preconfigured_service_invoker)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -31,44 +35,112 @@ def main():
     check_emergency_stop(os.environ.get("EMERGENCY_STOP", "false"))
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
-    try:
-        pr = fetch_merged_pr_for_commit(
-            repo_name, commit,
-            lambda api_path: json.loads(run(["gh", "api", api_path])),
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
+    gh_api = lambda api_path: json.loads(run(["gh", "api", api_path]))
     changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
-    paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
-    promoter_path = ".github/workflows/promote-release-candidate.yml"
-    if len(paths) != 1:
-        raise SystemExit("promotion commit must contain exactly one release candidate manifest")
-    manifest = json.loads(run(["git", "show", f"{commit}:{paths[0]}"]))
-    validate_candidate_manifest(manifest)
-    try:
-        validate_candidate_pr_paths(changed, manifest["source_sha"])
-    except ValueError as exc:
-        raise SystemExit(str(exc))
+    candidate_paths = [p for p in changed if p.startswith(".release/candidates/") and p.endswith(".json")]
+    recovery_paths = [p for p in changed if p.startswith(".release/recoveries/") and p.endswith(".json")]
     controller_sha = os.environ["CONTROLLER_SHA"]
     try:
         preparation_shas = json.loads(os.environ["PREPARATION_CONTROLLER_SHAS_JSON"])
-        verify_manifest_controller_pins(manifest, preparation_shas=preparation_shas,
-                                        promotion_sha=controller_sha)
-    except (KeyError, json.JSONDecodeError, ValueError) as exc:
-        raise SystemExit(str(exc)) from exc
-    promoter = run(["git", "show", f"{commit}:{promoter_path}"])
-    if f"promote.yml@{controller_sha}" not in promoter or f"controller_sha: {controller_sha}" not in promoter:
-        raise SystemExit("candidate promotion workflow does not pin the approved controller")
-    if "cloud_project_number:" not in promoter:
-        raise SystemExit("candidate promotion workflow does not pass the project number")
-    source_sha = manifest["source_sha"]
-    first_parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
+        candidate_promotion_shas = json.loads(os.environ["CANDIDATE_PROMOTION_CONTROLLER_SHAS_JSON"])
+    except (KeyError, json.JSONDecodeError) as exc:
+        raise SystemExit("controller SHA allowlist inputs are invalid") from exc
+
+    promoter_path = ".github/workflows/promote-release-candidate.yml"
+    parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
+    approval_pr = None
+    recovery_pr = None
+    candidate_pr = None
+    candidate_commit = commit
+    if len(candidate_paths) == 1 and not recovery_paths:
+        manifest_path = candidate_paths[0]
+        manifest_raw = run(["git", "show", f"{commit}:{manifest_path}"])
+        manifest = json.loads(manifest_raw)
+        validate_candidate_manifest(manifest)
+        validate_candidate_pr_paths(changed, manifest["source_sha"])
+        candidate_pr = fetch_merged_pr_for_commit(repo_name, commit, gh_api)
+        verify_human_authorization(candidate_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                                   commit_sha=commit, source_sha=parent)
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=preparation_shas,
+            approved_promotion_shas=candidate_promotion_shas)
+        candidate_prepare_workflow = run(["git", "show", f"{commit}:.github/workflows/prepare-release-candidate.yml"])
+        candidate_promote_workflow = run(["git", "show", f"{commit}:{promoter_path}"])
+        validate_candidate_workflow_pins(manifest, candidate_prepare_workflow, candidate_promote_workflow)
+        source_sha = manifest["source_sha"]
+        verify_freshness(source_sha, parent, repo_root=".",
+                         approved_controller_sha=manifest["promotion_controller_sha"])
+        approval_pr = candidate_pr
+    elif len(recovery_paths) == 1 and not candidate_paths:
+        recovery_path = recovery_paths[0]
+        recovery_raw = run(["git", "show", f"{commit}:{recovery_path}"])
+        recovery = json.loads(recovery_raw)
+        candidate_commit = recovery.get("candidate_manifest_commit")
+        if not isinstance(candidate_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", candidate_commit):
+            raise SystemExit("recovery record does not identify a full candidate manifest commit")
+        try:
+            candidate_pr = fetch_merged_pr_for_commit(repo_name, candidate_commit, gh_api)
+            recovery_pr = fetch_merged_pr_for_commit(repo_name, commit, gh_api)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        candidate_parent = run(["git", "rev-parse", f"{candidate_commit}^1"]).strip()
+        candidate_changed = run(["git", "diff", "--name-only",
+                                 f"{candidate_commit}^1", candidate_commit]).splitlines()
+        candidate_manifest_paths = [p for p in candidate_changed
+                                    if p.startswith(".release/candidates/") and p.endswith(".json")]
+        if len(candidate_manifest_paths) != 1:
+            raise SystemExit("original approval commit does not contain exactly one candidate manifest")
+        manifest_path = candidate_manifest_paths[0]
+        manifest_raw = run(["git", "show", f"{candidate_commit}:{manifest_path}"])
+        manifest = json.loads(manifest_raw)
+        validate_candidate_manifest(manifest)
+        validate_candidate_pr_paths(candidate_changed, manifest["source_sha"])
+        validate_recovery_pr_paths(changed, manifest["source_sha"])
+        verify_human_authorization(candidate_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                                   commit_sha=candidate_commit, source_sha=candidate_parent)
+        verify_human_authorization(recovery_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                                   commit_sha=commit, source_sha=parent)
+        manifest_hash = hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+        validate_recovery_manifest(
+            recovery, manifest, candidate_commit=candidate_commit,
+            candidate_manifest_sha256=manifest_hash, candidate_pr=candidate_pr)
+        current_manifest_raw = run(["git", "show", f"{parent}:{manifest_path}"])
+        if hashlib.sha256(current_manifest_raw.encode("utf-8")).hexdigest() != manifest_hash:
+            raise SystemExit("original candidate manifest changed after its approval")
+        try:
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=preparation_shas,
+                approved_promotion_shas=candidate_promotion_shas)
+            candidate_prepare_workflow = run(["git", "show", f"{candidate_commit}:.github/workflows/prepare-release-candidate.yml"])
+            candidate_promote_workflow = run(["git", "show", f"{candidate_commit}:{promoter_path}"])
+            validate_candidate_workflow_pins(manifest, candidate_prepare_workflow, candidate_promote_workflow)
+            verify_freshness(manifest["source_sha"], candidate_parent, repo_root=".",
+                             approved_controller_sha=manifest["promotion_controller_sha"])
+            verify_recovery_freshness(
+                manifest["source_sha"], candidate_parent, parent, ".",
+                original_controller_sha=manifest["promotion_controller_sha"],
+                current_controller_sha=controller_sha)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        approval_pr = recovery_pr
+        source_sha = manifest["source_sha"]
+    else:
+        raise SystemExit("promotion commit must contain exactly one candidate or recovery metadata record")
+
+    current_promoter = run(["git", "show", f"{commit}:{promoter_path}"])
     try:
-        verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
-                                   commit_sha=commit, source_sha=first_parent)
-        verify_freshness(source_sha, first_parent, repo_root=".", approved_controller_sha=controller_sha)
+        validate_current_promotion_workflow(
+            current_promoter, controller_sha=controller_sha,
+            preparation_shas=preparation_shas,
+            candidate_promotion_shas=candidate_promotion_shas,
+            repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
+            owner_id=os.environ["EXPECTED_OWNER_ID"], actor_id=os.environ["ALLOWED_ACTOR_ID"])
     except ValueError as exc:
-        raise SystemExit(str(exc))
+        raise SystemExit(str(exc)) from exc
+    if f"promote.yml@{controller_sha}" not in current_promoter:
+        raise SystemExit("promotion caller does not pin the currently executing controller")
+    if "cloud_project_number:" not in current_promoter:
+        raise SystemExit("promotion workflow does not pass the Cloud project number")
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
     if manifest["schema_baseline_sha"] != baseline:
         raise SystemExit("candidate schema baseline differs from the approved isolated baseline")
@@ -181,11 +253,14 @@ def main():
         except Exception:
             restore_traffic(run, prior_traffic, service, project, region)
             raise
-        merge_time = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
+        merge_time = datetime.fromisoformat(approval_pr["merged_at"].replace("Z", "+00:00"))
         approval_to_promotion = round((datetime.now(timezone.utc) - merge_time).total_seconds(), 3)
         result = {
             "format": "clasflo-release-result/v1", "candidate_source_sha": source_sha,
-            "candidate_manifest_commit": commit, "candidate_pr": pr["number"],
+            "candidate_manifest_commit": candidate_commit,
+            "candidate_pr": candidate_pr["number"],
+            "recovery_commit": commit if recovery_pr else None,
+            "recovery_pr": recovery_pr["number"] if recovery_pr else None,
             "image": image, "build_id": build_id, "cloud_run_service": service,
             "health": "GET /login returned HTTP 200 with authenticated request",
             "approval_to_promotion_seconds": approval_to_promotion,
