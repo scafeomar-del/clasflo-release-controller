@@ -1386,11 +1386,12 @@ def find_resumable_candidate_url(revisions, service_data, image, tag="approved-c
     if not isinstance(traffic, list):
         raise ValueError("Cloud Run candidate traffic state is invalid")
     tagged = [row for row in traffic if isinstance(row, dict) and row.get("tag") == tag]
+    candidate_url = tagged[0].get("url") if len(tagged) == 1 else None
     if (len(tagged) != 1 or tagged[0].get("revisionName") != revision_name
-            or tagged[0].get("url") != revision_url
-            or tagged[0].get("percent") not in (None, 0, "0")):
+            or tagged[0].get("percent") not in (None, 0, "0")
+            or not isinstance(candidate_url, str) or not candidate_url.startswith("https://")):
         raise ValueError("existing candidate revision is not uniquely tagged with zero traffic")
-    return tagged[0]["url"]
+    return candidate_url
 
 
 def identity_token_command(service_account, audience):
