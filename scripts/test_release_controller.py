@@ -1485,6 +1485,72 @@ on:
         with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
             verify_freshness(source, approved, self.root, approved_controller_sha="c" * 40)
 
+    def test_freshness_allows_only_exact_production_promotion_controller_pin_update(self):
+        prep_path = ".github/workflows/prepare-production-release-candidate.yml"
+        release_path = ".github/workflows/clasflo-cloud-run-release.yml"
+        approved_sha = "a" * 40
+        old_sha = "b" * 40
+        prep_file = self.root / prep_path
+        prep_file.write_text(
+            "name: Prepare production candidate\non:\n  workflow_dispatch:\n    inputs:\n"
+            "      source_sha:\n        description: Exact current main SHA\n        required: true\n        type: string\n"
+            "jobs:\n  prepare:\n    with:\n      source_sha: ${{ inputs.source_sha }}\n"
+            f"      controller_sha: {old_sha}\n      promotion_controller_sha: {old_sha}\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{old_sha}\n",
+            encoding="utf-8")
+        release_file = self.root / release_path
+        release_file.write_text(
+            "name: Production release\njobs:\n  deploy:\n    steps:\n"
+            "      - name: Check out pinned production release controller\n"
+            "        uses: actions/checkout@" + "c" * 40 + "\n"
+            "        with:\n          repository: scafeomar-del/clasflo-release-controller\n"
+            f"          ref: {old_sha}\n"
+            f"          PREPARATION_CONTROLLER_SHAS_JSON: '[\"{old_sha}\"]'\n"
+            f"          CONTROLLER_SHA: {old_sha}\n",
+            encoding="utf-8")
+        self.git("add", prep_path, release_path)
+        self.git("commit", "-m", "production caller baseline")
+        source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8").replace(old_sha, approved_sha).replace(
+                "        type: string\n",
+                "        type: string\n"
+                "      reuse_build_id:\n"
+                "        description: Reuse a previously successful verified Cloud Build\n"
+                "        required: false\n        type: string\n").replace(
+                    "      source_sha: ${{ inputs.source_sha }}\n",
+                    "      source_sha: ${{ inputs.source_sha }}\n"
+                    "      reuse_build_id: ${{ inputs.reuse_build_id }}\n"),
+            encoding="utf-8")
+        release_file.write_text(
+            release_file.read_text(encoding="utf-8").replace(old_sha, approved_sha),
+            encoding="utf-8")
+        self.git("add", prep_path, release_path)
+        self.git("commit", "-m", "pin production preparation and promotion controller")
+        approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(source, approved, self.root, approved_controller_sha=approved_sha)
+
+        release_file.write_text(
+            release_file.read_text(encoding="utf-8").replace(
+                "name: Production release", "name: Production release with unrelated change"),
+            encoding="utf-8")
+        self.git("add", release_path)
+        self.git("commit", "-m", "change unrelated production release workflow content")
+        with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+            verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                             self.root, approved_controller_sha=approved_sha)
+
+        self.git("reset", "--hard", approved)
+        release_file.write_text(
+            release_file.read_text(encoding="utf-8").replace(approved_sha, "d" * 40),
+            encoding="utf-8")
+        self.git("add", release_path)
+        self.git("commit", "-m", "pin an unapproved production controller")
+        with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
+            verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                             self.root, approved_controller_sha=approved_sha)
+
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
         candidate_sha = "a" * 40
