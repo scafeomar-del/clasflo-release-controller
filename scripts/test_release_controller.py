@@ -45,8 +45,7 @@ from release_controller import (
     verify_recovery_freshness,
     validate_current_promotion_workflow,
     find_resumable_candidate_url,
-    identity_token_command,
-    sanitized_cli_error,
+    validate_health_probe_token,
 )
 from prepare_release import cloud_build_options, discover_candidate_schema_evidence
 import promote_release
@@ -399,32 +398,17 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uniquely tagged"):
             find_resumable_candidate_url([revision], bad_url, image)
 
-    def test_health_identity_token_uses_explicit_service_account_impersonation(self):
-        command = identity_token_command(
-            "promoter@clasflo-live-load-testing.iam.gserviceaccount.com",
-            "https://clasflo-release-prototype.example",
-        )
-        self.assertEqual(command, [
-            "gcloud", "auth", "print-identity-token", "--impersonate-service-account",
-            "promoter@clasflo-live-load-testing.iam.gserviceaccount.com",
-            "--audiences", "https://clasflo-release-prototype.example", "--include-email",
-        ])
-        for account, audience in (("attacker@example.com", "https://service.example"),
-                                  ("promoter@example.com", "http://service.example")):
-            with self.subTest(account=account), self.assertRaisesRegex(ValueError, "identity parameters"):
-                identity_token_command(account, audience)
-
-    def test_sanitized_cli_error_preserves_reason_and_redacts_credentials(self):
-        error = SimpleNamespace(stderr=(
-            "ERROR: permission denied for access_token=ya29.secret-value "
-            "Bearer abc.def.ghi eyJabcdefgh.payload.signature"
-        ))
-        output = sanitized_cli_error(error)
-        self.assertIn("permission denied", output)
-        self.assertNotIn("secret-value", output)
-        self.assertNotIn("abc.def.ghi", output)
-        self.assertNotIn("eyJabcdefgh.payload.signature", output)
-        self.assertIn("[REDACTED]", output)
+    def test_health_probe_token_requires_the_exact_cloud_run_audience(self):
+        audience = "https://clasflo-release-prototype.example"
+        self.assertEqual(validate_health_probe_token("jwt", audience, audience), "jwt")
+        for token, token_audience, service_url in (
+            ("", audience, audience),
+            ("jwt", "https://other.example", audience),
+            ("jwt", audience, "http://unsafe.example"),
+        ):
+            with self.subTest(token_audience=token_audience, service_url=service_url), \
+                    self.assertRaisesRegex(ValueError, "candidate health token"):
+                validate_health_probe_token(token, token_audience, service_url)
 
     def test_no_migration_diff_passes_without_historical_reconciliation(self):
         result = schema_check(self.baseline, self.candidate, self.root)
@@ -672,6 +656,8 @@ class ReleaseControllerTests(unittest.TestCase):
             "TRIAL_SERVICE": "clasflo-release-prototype",
             "PROMOTE_SERVICE_ACCOUNT": "promoter@example.iam.gserviceaccount.com",
             "RUNTIME_SERVICE_ACCOUNT": "runtime@example.iam.gserviceaccount.com",
+            "CANDIDATE_HEALTH_ID_TOKEN": "fake-identity-token",
+            "CANDIDATE_HEALTH_TOKEN_AUDIENCE": "https://service.example",
         }
         response = MagicMock()
         response.__enter__.return_value.status = 200
@@ -1469,6 +1455,15 @@ class ReleaseControllerTests(unittest.TestCase):
             "job_workflow_sha", "job_workflow_ref", "actions: read", "id-token: write",
         ):
             self.assertIn(required, workflow)
+
+    def test_cloud_run_health_token_is_federated_for_the_described_audience(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")
+        self.assertIn("id_token_audience: ${{ steps.candidate-service.outputs.url }}", workflow)
+        self.assertIn("token_format: id_token", workflow)
+        self.assertIn("id_token_include_email: true", workflow)
+        self.assertIn("CANDIDATE_HEALTH_ID_TOKEN: ${{ steps.probe-token.outputs.id_token }}", workflow)
+        self.assertIn("CANDIDATE_HEALTH_TOKEN_AUDIENCE: ${{ steps.candidate-service.outputs.url }}", workflow)
+        self.assertNotIn("gcloud auth print-identity-token", workflow)
 
     def test_promotion_verification_step_receives_expected_owner_id(self):
         workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")

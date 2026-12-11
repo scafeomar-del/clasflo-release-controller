@@ -22,7 +22,7 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
                                has_preconfigured_service_invoker, find_resumable_candidate_url,
-                               identity_token_command, sanitized_cli_error)
+                               validate_health_probe_token)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -249,12 +249,11 @@ def main():
         if not service_url:
             raise SystemExit("Cloud Run did not return the service URL")
         try:
-            token = run(identity_token_command(
-                os.environ["PROMOTE_SERVICE_ACCOUNT"], service_url)).strip()
-        except subprocess.CalledProcessError as exc:
-            detail = sanitized_cli_error(exc)
-            raise SystemExit("candidate health identity token generation failed"
-                             + (f": {detail}" if detail else "")) from exc
+            token = validate_health_probe_token(
+                os.environ.get("CANDIDATE_HEALTH_ID_TOKEN", ""),
+                os.environ.get("CANDIDATE_HEALTH_TOKEN_AUDIENCE", ""), service_url)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         request = urllib.request.Request(candidate_url.rstrip("/") + "/login",
                                          headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(request, timeout=30) as response:

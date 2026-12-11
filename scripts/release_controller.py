@@ -1356,6 +1356,15 @@ def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, ima
         raise ValueError("this exact image digest already has a Cloud Run revision")
 
 
+def validate_health_probe_token(token, token_audience, service_url):
+    """Require the workflow-minted token to target the exact Cloud Run service audience."""
+    if (not isinstance(token, str) or not token
+            or not isinstance(service_url, str) or not service_url.startswith("https://")
+            or token_audience != service_url):
+        raise ValueError("candidate health token is missing or bound to a different service audience")
+    return token
+
+
 def find_resumable_candidate_url(revisions, service_data, image, tag="approved-candidate"):
     """Resume only the unique exact-digest revision already tagged with zero traffic."""
     if not isinstance(revisions, list) or not isinstance(service_data, dict):
@@ -1394,29 +1403,6 @@ def find_resumable_candidate_url(revisions, service_data, image, tag="approved-c
             or not isinstance(candidate_url, str) or not candidate_url.startswith("https://")):
         raise ValueError("existing candidate revision is not uniquely tagged with zero traffic")
     return candidate_url
-
-
-def identity_token_command(service_account, audience):
-    if (not isinstance(service_account, str) or service_account.count("@") != 1
-            or not re.fullmatch(r"[A-Za-z0-9._+-]+", service_account.split("@", 1)[0])
-            or not service_account.endswith(".iam.gserviceaccount.com")
-            or not isinstance(audience, str) or not audience.startswith("https://")):
-        raise ValueError("candidate health identity parameters are invalid")
-    return ["gcloud", "auth", "print-identity-token", "--impersonate-service-account",
-            service_account, "--audiences", audience, "--include-email"]
-
-def sanitized_cli_error(exc):
-    """Return actionable CLI diagnostics without exposing bearer tokens or credentials."""
-    output = getattr(exc, "stderr", None) or getattr(exc, "output", None) or str(exc)
-    if isinstance(output, bytes):
-        output = output.decode("utf-8", errors="replace")
-    output = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", output)
-    output = re.sub(r"ya29\.[A-Za-z0-9._~-]+", "[REDACTED]", output)
-    output = re.sub(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", output)
-    output = re.sub(r"(?i)(access[_ -]?token|id[_ -]?token|authorization)\s*[:=]\s*[^,\s]+",
-                    r"\1=[REDACTED]", output)
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    return " ".join(lines[-3:])[:1000]
 
 
 def load_json(path):
