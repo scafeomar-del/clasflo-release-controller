@@ -5,6 +5,7 @@ on:
     inputs:
       controller_sha: { type: string, required: true }
       preparation_controller_shas_json: { type: string, required: true }
+      candidate_promotion_controller_shas_json: { type: string, required: true }
       allowed_repository_id: { type: string, required: true }
       allowed_owner_id: { type: string, required: true }
       allowed_actor_id: { type: string, required: true }
@@ -109,5 +110,6 @@ jobs:
           ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
           CONTROLLER_SHA: ${{ inputs.controller_sha }}
           PREPARATION_CONTROLLER_SHAS_JSON: ${{ inputs.preparation_controller_shas_json }}
+          CANDIDATE_PROMOTION_CONTROLLER_SHAS_JSON: ${{ inputs.candidate_promotion_controller_shas_json }}
           EMERGENCY_STOP: ${{ inputs.emergency_stop }}
         run: python3 ../controller/scripts/promote_release.py

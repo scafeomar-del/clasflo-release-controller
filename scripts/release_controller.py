@@ -1007,18 +1007,213 @@ def validate_candidate_pr_paths(paths, source_sha):
     return expected
 
 
-def verify_manifest_controller_pins(manifest, *, preparation_shas, promotion_sha):
-    """Bind preparer and promoter revisions to separate exact SHA pins."""
+def validate_recovery_pr_paths(paths, source_sha):
+    """Require a recovery approval PR to change only its source-bound metadata file."""
+    if not SHA_RE.fullmatch(source_sha or ""):
+        raise ValueError("recovery source SHA is invalid")
+    expected = f".release/recoveries/{source_sha}.json"
+    if paths != [expected]:
+        raise ValueError("recovery PR must contain only the exact candidate recovery record")
+    return expected
+
+
+def validate_recovery_manifest(recovery, manifest, *, candidate_commit,
+                               candidate_manifest_sha256, candidate_pr):
+    """Bind the second human approval to the exact previously approved candidate."""
+    required = {
+        "format", "candidate_manifest_commit", "candidate_manifest_path",
+        "candidate_manifest_sha256", "candidate_pr_number", "candidate_pr_merged_at",
+        "source_sha", "build_id", "image_digest", "schema_baseline_sha",
+        "controller_sha", "promotion_controller_sha",
+    }
+    if not isinstance(recovery, dict) or set(recovery) != required:
+        raise ValueError("recovery record has missing or unexpected fields")
+    source_sha = manifest.get("source_sha")
+    if not SHA_RE.fullmatch(source_sha or ""):
+        raise ValueError("recovery candidate source SHA is invalid")
+    expected = {
+        "format": "clasflo-release-recovery/v1",
+        "candidate_manifest_commit": candidate_commit,
+        "candidate_manifest_path": f".release/candidates/{source_sha}.json",
+        "candidate_manifest_sha256": candidate_manifest_sha256,
+        "candidate_pr_number": candidate_pr.get("number"),
+        "candidate_pr_merged_at": candidate_pr.get("merged_at"),
+        "source_sha": source_sha,
+        "build_id": manifest.get("build_id"),
+        "image_digest": manifest.get("image_digest"),
+        "schema_baseline_sha": manifest.get("schema_baseline_sha"),
+        "controller_sha": manifest.get("controller_sha"),
+        "promotion_controller_sha": manifest.get("promotion_controller_sha"),
+    }
+    if not SHA_RE.fullmatch(candidate_commit or ""):
+        raise ValueError("recovery candidate manifest commit is invalid")
+    if not HEX_RE.fullmatch(candidate_manifest_sha256 or ""):
+        raise ValueError("recovery candidate manifest digest is invalid")
+    if any(recovery.get(key) != value for key, value in expected.items()):
+        raise ValueError("recovery record does not match the original approved candidate")
+    if not isinstance(candidate_pr.get("number"), int) or not candidate_pr.get("merged_at"):
+        raise ValueError("original candidate PR approval record is invalid")
+    return recovery
+
+
+def verify_recovery_freshness(source_sha, original_base_sha, recovery_base_sha, repo_root, *,
+                              original_controller_sha, current_controller_sha):
+    """Recheck initial freshness and allow only the reviewed recovery metadata/control delta."""
+    verify_commit_range(original_base_sha, recovery_base_sha, repo_root)
+    verify_freshness(source_sha, original_base_sha, repo_root,
+                     approved_controller_sha=original_controller_sha)
+    changed = run_git(repo_root, "diff", "--name-only", original_base_sha,
+                      recovery_base_sha).stdout.decode().splitlines()
+    for path in changed:
+        if ((path.startswith(".release/candidates/") and path.endswith(".json"))
+                or (path.startswith(".release/recoveries/") and path.endswith(".json"))):
+            continue
+        if path not in RELEASE_WORKFLOW_PIN_FILES:
+            raise ValueError("candidate is stale: non-release source changed after original approval")
+        original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()
+        current = run_git(repo_root, "show", f"{recovery_base_sha}:{path}").stdout.decode()
+        is_prepare = path.endswith("prepare-release-candidate.yml")
+
+        def normalize(content, *, expected_pin, recovery):
+            controller_workflow = "prepare" if is_prepare else "promote"
+            pin_patterns = (
+                rf"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/{controller_workflow}\.yml@)([0-9a-f]{{40}})(\s*)$",
+                r"^(\s*controller_sha: )([0-9a-f]{40})(\s*)$",
+                r"^(\s*promotion_controller_sha: )([0-9a-f]{40})(\s*)$",
+            )
+            pin_count = 0
+            lines = []
+            for line in content.splitlines(keepends=True):
+                body = line.rstrip("\n")
+                matched = False
+                for pattern in pin_patterns:
+                    found = re.match(pattern, body)
+                    if found:
+                        if found.group(2) != expected_pin:
+                            raise ValueError("candidate is stale: recovery controller pin differs")
+                        newline = "\n" if line.endswith("\n") else ""
+                        line = found.group(1) + "PIN" + found.group(3) + newline
+                        pin_count += 1
+                        matched = True
+                        break
+                if matched:
+                    lines.append(line)
+                    continue
+                if recovery and body.strip() == "actions: read":
+                    continue
+                if recovery and body.strip() == "- '.release/recoveries/*.json'":
+                    continue
+                if recovery and "candidate_promotion_controller_shas_json:" in body:
+                    continue
+                lines.append(line)
+            expected_count = 3 if is_prepare else 2
+            if pin_count != expected_count:
+                raise ValueError("candidate is stale: expected exact preparation or promotion controller pin set")
+            return "".join(lines)
+
+        if is_prepare:
+            original_normalized = normalize(original, expected_pin=original_controller_sha, recovery=False)
+            # The prepare action remains pinned to its previously authorized SHA; only its promoter handoff changes.
+            original_promotion = re.search(r"^\s*promotion_controller_sha: ([0-9a-f]{40})$", original, re.MULTILINE)
+            current_promotion = re.search(r"^\s*promotion_controller_sha: ([0-9a-f]{40})$", current, re.MULTILINE)
+            current_for_normalization = current.replace(
+                f"promotion_controller_sha: {current_controller_sha}",
+                f"promotion_controller_sha: {original_controller_sha}")
+            current_normalized = normalize(current_for_normalization,
+                                           expected_pin=original_controller_sha, recovery=False)
+            if (not original_promotion or original_promotion.group(1) != original_controller_sha
+                    or not current_promotion or current_promotion.group(1) != current_controller_sha
+                    or original_normalized != current_normalized):
+                raise ValueError("candidate is stale: preparation workflow changes exceed the reviewed promoter pin update")
+        elif normalize(original, expected_pin=original_controller_sha, recovery=False) != normalize(
+                current, expected_pin=current_controller_sha, recovery=True):
+            raise ValueError("candidate is stale: promotion workflow changes exceed the reviewed recovery correction")
+    run_git(repo_root, "merge-base", "--is-ancestor", source_sha, recovery_base_sha)
+    return changed
+
+
+def validate_current_promotion_workflow(workflow, *, controller_sha,
+                                        preparation_shas, candidate_promotion_shas,
+                                        repository_id, owner_id, actor_id):
+    """Fail closed on trigger, permissions, pins, identity inputs, or dispatch drift."""
+    if workflow.count(f"promote.yml@{controller_sha}") != 1:
+        raise ValueError("current promotion caller does not pin the exact recovery controller")
+    if len(re.findall(r"^\s+controller_sha: " + re.escape(controller_sha) + r"$",
+                      workflow, re.MULTILINE)) != 1:
+        raise ValueError("current promotion caller does not pass the exact controller SHA")
+    if "workflow_dispatch:" in workflow or "repository_dispatch:" in workflow:
+        raise ValueError("current promotion caller must not add a manual or dispatch trigger")
+    expected_trigger = ("on:\n  push:\n    branches: [main]\n    paths:\n"
+                        "      - '.release/candidates/*.json'\n      - '.release/recoveries/*.json'")
+    if expected_trigger not in workflow:
+        raise ValueError("current promotion caller must use only the restricted main-branch push trigger")
+    if any(value not in workflow for value in (
+            "contents: read", "pull-requests: read", "id-token: write",
+            f"allowed_repository_id: '{repository_id}'",
+            f"allowed_owner_id: '{owner_id}'", f"allowed_actor_id: '{actor_id}'")):
+        raise ValueError("current promotion caller is missing required identity or permission restrictions")
+    top_permissions = re.search(r"(?ms)^permissions:\n(.*?)(?=^concurrency:|^jobs:)", workflow)
+    if not top_permissions or re.findall(r"^  ([a-z-]+): ([a-z]+)$", top_permissions.group(1), re.MULTILINE) != [("contents", "read")]:
+        raise ValueError("current promotion caller top-level permissions differ from the approved minimum")
+    jobs = re.search(r"(?ms)^jobs:\n(.*)$", workflow)
+    if not jobs or re.findall(r"^  ([a-z_]+):$", jobs.group(1), re.MULTILINE) != ["promote"]:
+        raise ValueError("current promotion caller must have only the pinned promotion job")
+    job = re.search(r"(?ms)^  promote:\n(.*?)(?=^  [a-z_]+:\n|\Z)", workflow)
+    if not job or "      steps:" in job.group(1):
+        raise ValueError("current promotion caller must invoke only the pinned reusable job")
+    permission_block = re.search(r"(?ms)^    permissions:\n(.*?)(?=^    uses:)", job.group(1))
+    if not permission_block:
+        raise ValueError("current promotion caller is missing job permissions")
+    permissions = re.findall(r"^      ([a-z-]+): ([a-z]+)$", permission_block.group(1), re.MULTILINE)
+    if sorted(permissions) != sorted([
+        ("actions", "read"), ("contents", "read"),
+        ("pull-requests", "read"), ("id-token", "write"),
+    ]):
+        raise ValueError("current promotion caller permissions differ from the approved minimum")
+    input_match = re.search(r"(?ms)^    with:\n(.*)$", job.group(1))
+    if not input_match:
+        raise ValueError("current promotion caller is missing reusable workflow inputs")
+    input_block = input_match.group(1)
+    input_keys = re.findall(r"^      ([a-z_]+):", input_block, re.MULTILINE)
+    required_inputs = {
+        "controller_sha", "preparation_controller_shas_json", "candidate_promotion_controller_shas_json",
+        "allowed_repository_id", "allowed_owner_id", "allowed_actor_id", "cloud_project",
+        "cloud_project_number", "cloud_region", "workload_identity_provider",
+        "promote_service_account", "runtime_service_account", "trial_service",
+        "schema_baseline_sha", "artifact_repository", "emergency_stop",
+    }
+    if set(input_keys) != required_inputs or len(input_keys) != len(required_inputs):
+        raise ValueError("current promotion caller reusable workflow inputs are incomplete or unexpected")
+    json_inputs = (
+        ("preparation_controller_shas_json", preparation_shas),
+        ("candidate_promotion_controller_shas_json", candidate_promotion_shas),
+    )
+    for key, expected_shas in json_inputs:
+        matched = re.findall(r"^      " + key + r": '([^']+)'$", input_block, re.MULTILINE)
+        try:
+            actual_shas = json.loads(matched[0]) if len(matched) == 1 else None
+        except json.JSONDecodeError:
+            actual_shas = None
+        if actual_shas != expected_shas:
+            raise ValueError("current promotion caller controller SHA allowlist differs from approved exact SHAs")
+    return True
+
+def verify_manifest_controller_pins(manifest, *, preparation_shas, promotion_sha=None,
+                                    approved_promotion_shas=None):
+    """Bind candidate pins to separately configured, exact controller SHA sets."""
     if not isinstance(preparation_shas, list) or not preparation_shas:
         raise ValueError("no exact preparation controller revisions are authorized")
     if any(not SHA_RE.fullmatch(value or "") for value in preparation_shas):
         raise ValueError("an authorized preparation controller revision is invalid")
     if manifest.get("controller_sha") not in preparation_shas:
         raise ValueError("candidate manifest preparation controller revision is not authorized")
-    if not SHA_RE.fullmatch(promotion_sha or ""):
-        raise ValueError("promotion controller revision is invalid")
-    if manifest.get("promotion_controller_sha") != promotion_sha:
-        raise ValueError("candidate manifest promotion controller revision differs from the pinned promoter")
+    if approved_promotion_shas is None:
+        approved_promotion_shas = [promotion_sha] if SHA_RE.fullmatch(promotion_sha or "") else []
+    if (not isinstance(approved_promotion_shas, list) or not approved_promotion_shas
+            or any(not SHA_RE.fullmatch(value or "") for value in approved_promotion_shas)):
+        raise ValueError("no exact candidate promotion controller revisions are authorized")
+    if manifest.get("promotion_controller_sha") not in approved_promotion_shas:
+        raise ValueError("candidate manifest promotion controller revision differs from the pinned promoter or approved allowlist")
 
 
 def has_preconfigured_service_invoker(policy, service_account):
