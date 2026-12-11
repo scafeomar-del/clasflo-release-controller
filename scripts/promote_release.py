@@ -21,7 +21,8 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                validate_recovery_manifest, validate_current_promotion_workflow,
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
-                               has_preconfigured_service_invoker)
+                               has_preconfigured_service_invoker, find_resumable_candidate_url,
+                               identity_token_command)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -211,6 +212,7 @@ def main():
                 iam_policy, os.environ["PROMOTE_SERVICE_ACCOUNT"]):
             raise SystemExit("promotion identity lacks a preconfigured service-level Cloud Run invoker binding")
         prior_traffic = []
+        candidate_url = None
         existing = subprocess.run(["gcloud", "run", "services", "describe", service,
                                    "--project", project, "--region", region, "--format=json"],
                                   capture_output=True, text=True, timeout=60)
@@ -219,29 +221,34 @@ def main():
             prior_traffic = previous_service.get("status", {}).get("traffic", [])
             revisions = json.loads(run(["gcloud", "run", "revisions", "list", "--service", service,
                                         "--project", project, "--region", region, "--format=json"]))
-            existing_images = {container.get("image") for revision in revisions
-                               for container in revision.get("spec", {}).get("containers", [])}
             try:
-                reject_duplicate_candidate(existing_branch=False,
-                                           existing_image_revisions=existing_images,
-                                           image=image)
+                candidate_url = find_resumable_candidate_url(revisions, previous_service, image)
+                if not candidate_url:
+                    existing_images = {container.get("image") for revision in revisions
+                                       for container in revision.get("spec", {}).get("containers", [])}
+                    reject_duplicate_candidate(existing_branch=False,
+                                               existing_image_revisions=existing_images,
+                                               image=image)
             except ValueError as exc:
                 raise SystemExit(str(exc))
-        deploy = ["gcloud", "run", "deploy", service, "--project", project, "--region", region,
-                  "--image", image, "--service-account", os.environ["RUNTIME_SERVICE_ACCOUNT"],
-                  "--no-allow-unauthenticated", "--no-traffic", "--tag", "approved-candidate",
-                  "--quiet"]
-        run(deploy, capture=False, timeout=1800)
-        service_data = json.loads(run(["gcloud", "run", "services", "describe", service,
-                                       "--project", project, "--region", region, "--format=json"]))
-        tagged = service_data.get("status", {}).get("traffic", [])
-        candidate_url = next((row.get("url") for row in tagged if row.get("tag") == "approved-candidate"), None)
         if not candidate_url:
-            raise SystemExit("Cloud Run did not return the tagged candidate URL")
+            deploy = ["gcloud", "run", "deploy", service, "--project", project, "--region", region,
+                      "--image", image, "--service-account", os.environ["RUNTIME_SERVICE_ACCOUNT"],
+                      "--no-allow-unauthenticated", "--no-traffic", "--tag", "approved-candidate",
+                      "--quiet"]
+            run(deploy, capture=False, timeout=1800)
+            service_data = json.loads(run(["gcloud", "run", "services", "describe", service,
+                                           "--project", project, "--region", region, "--format=json"]))
+            tagged = service_data.get("status", {}).get("traffic", [])
+            candidate_url = next((row.get("url") for row in tagged if row.get("tag") == "approved-candidate"), None)
+            if not candidate_url:
+                raise SystemExit("Cloud Run did not return the tagged candidate URL")
+        else:
+            service_data = previous_service
         service_url = service_data.get("status", {}).get("url")
         if not service_url:
             raise SystemExit("Cloud Run did not return the service URL")
-        token = run(["gcloud", "auth", "print-identity-token", "--audiences", service_url]).strip()
+        token = run(identity_token_command(os.environ["PROMOTE_SERVICE_ACCOUNT"], service_url)).strip()
         request = urllib.request.Request(candidate_url.rstrip("/") + "/login",
                                          headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(request, timeout=30) as response:

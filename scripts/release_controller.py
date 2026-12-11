@@ -1356,6 +1356,54 @@ def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, ima
         raise ValueError("this exact image digest already has a Cloud Run revision")
 
 
+def find_resumable_candidate_url(revisions, service_data, image, tag="approved-candidate"):
+    """Resume only the unique exact-digest revision already tagged with zero traffic."""
+    if not isinstance(revisions, list) or not isinstance(service_data, dict):
+        raise ValueError("Cloud Run candidate state is invalid")
+    matches = []
+    for revision in revisions:
+        if not isinstance(revision, dict):
+            raise ValueError("Cloud Run revision record is invalid")
+        containers = revision.get("spec", {}).get("containers", [])
+        if not isinstance(containers, list):
+            raise ValueError("Cloud Run revision containers are invalid")
+        if any(isinstance(container, dict) and container.get("image") == image
+               for container in containers):
+            matches.append(revision)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("exact candidate image appears in multiple Cloud Run revisions")
+    metadata = matches[0].get("metadata", {})
+    revision_name = metadata.get("name") if isinstance(metadata, dict) else None
+    status = matches[0].get("status", {})
+    revision_url = status.get("url") if isinstance(status, dict) else None
+    if not isinstance(revision_name, str) or not revision_name:
+        raise ValueError("existing candidate revision has no exact revision identity")
+    if not isinstance(revision_url, str) or not revision_url.startswith("https://"):
+        raise ValueError("existing candidate revision has no secure health URL")
+    traffic = service_data.get("status", {}).get("traffic", [])
+    if not isinstance(traffic, list):
+        raise ValueError("Cloud Run candidate traffic state is invalid")
+    tagged = [row for row in traffic if isinstance(row, dict) and row.get("tag") == tag]
+    candidate_url = tagged[0].get("url") if len(tagged) == 1 else None
+    if (len(tagged) != 1 or tagged[0].get("revisionName") != revision_name
+            or tagged[0].get("percent") not in (None, 0, "0")
+            or not isinstance(candidate_url, str) or not candidate_url.startswith("https://")):
+        raise ValueError("existing candidate revision is not uniquely tagged with zero traffic")
+    return candidate_url
+
+
+def identity_token_command(service_account, audience):
+    if (not isinstance(service_account, str) or service_account.count("@") != 1
+            or not re.fullmatch(r"[A-Za-z0-9._+-]+", service_account.split("@", 1)[0])
+            or not service_account.endswith(".iam.gserviceaccount.com")
+            or not isinstance(audience, str) or not audience.startswith("https://")):
+        raise ValueError("candidate health identity parameters are invalid")
+    return ["gcloud", "auth", "print-identity-token", "--impersonate-service-account",
+            service_account, "--audiences", audience, "--include-email"]
+
+
 def load_json(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 
