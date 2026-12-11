@@ -21,7 +21,7 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                validate_recovery_manifest, validate_current_promotion_workflow,
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
-                               has_preconfigured_service_invoker, find_resumable_candidate_url)
+                               has_preconfigured_service_invoker, find_resumable_candidate_url,\n                               validate_health_probe_token)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -247,10 +247,12 @@ def main():
         service_url = service_data.get("status", {}).get("url")
         if not service_url:
             raise SystemExit("Cloud Run did not return the service URL")
-        token = os.environ.get("CANDIDATE_HEALTH_ID_TOKEN", "")
-        token_audience = os.environ.get("CANDIDATE_HEALTH_TOKEN_AUDIENCE", "")
-        if not token or token_audience != service_url or not service_url.startswith("https://"):
-            raise SystemExit("candidate health token is missing or bound to a different service audience")
+        try:
+            token = validate_health_probe_token(
+                os.environ.get("CANDIDATE_HEALTH_ID_TOKEN", ""),
+                os.environ.get("CANDIDATE_HEALTH_TOKEN_AUDIENCE", ""), service_url)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         request = urllib.request.Request(candidate_url.rstrip("/") + "/login",
                                          headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(request, timeout=30) as response:
