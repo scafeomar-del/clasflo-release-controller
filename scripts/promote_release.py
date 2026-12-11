@@ -21,7 +21,7 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                validate_recovery_manifest, validate_current_promotion_workflow,
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
-                               has_preconfigured_service_invoker)
+                               has_preconfigured_service_invoker, find_resumable_candidate_url,\n                               identity_token_command)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
