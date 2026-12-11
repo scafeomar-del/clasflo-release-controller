@@ -44,6 +44,8 @@ from release_controller import (
     validate_recovery_manifest,
     verify_recovery_freshness,
     validate_current_promotion_workflow,
+    find_resumable_candidate_url,
+    identity_token_command,
 )
 from prepare_release import cloud_build_options, discover_candidate_schema_evidence
 import promote_release
@@ -369,6 +371,47 @@ class ReleaseControllerTests(unittest.TestCase):
                                        image=IMAGE_URI + "@" + DIGEST)
         reject_duplicate_candidate(existing_branch=False,
                                    existing_image_revisions=(), image=IMAGE_URI + "@" + DIGEST)
+
+    def test_resumable_candidate_requires_unique_exact_tag_and_zero_traffic(self):
+        image = IMAGE_URI + "@" + DIGEST
+        revision = {
+            "metadata": {"name": "clasflo-release-prototype-00002-qix"},
+            "spec": {"containers": [{"image": image}]},
+            "status": {"url": "https://revision.example"},
+        }
+        service = {"status": {"traffic": [{
+            "tag": "approved-candidate", "revisionName": "clasflo-release-prototype-00002-qix",
+            "url": "https://tag.example", "percent": 0,
+        }]}}
+        self.assertEqual(find_resumable_candidate_url([revision], service, image), "https://tag.example")
+        self.assertIsNone(find_resumable_candidate_url([], service, image))
+        for revisions, status, message in (
+            ([revision], {"traffic": []}, "uniquely tagged"),
+            ([revision], {"traffic": [{**service["status"]["traffic"][0], "revisionName": "other"}]}, "uniquely tagged"),
+            ([revision], {"traffic": [{**service["status"]["traffic"][0], "percent": 100}]}, "uniquely tagged"),
+            ([revision, dict(revision, metadata={"name": "duplicate"})], service["status"], "multiple Cloud Run revisions"),
+        ):
+            bad_service = {"status": status}
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                find_resumable_candidate_url(revisions, bad_service, image)
+        bad_url = {"status": {"traffic": [{**service["status"]["traffic"][0], "url": "http://unsafe.example"}]}}
+        with self.assertRaisesRegex(ValueError, "uniquely tagged"):
+            find_resumable_candidate_url([revision], bad_url, image)
+
+    def test_health_identity_token_uses_explicit_service_account_impersonation(self):
+        command = identity_token_command(
+            "promoter@clasflo-live-load-testing.iam.gserviceaccount.com",
+            "https://clasflo-release-prototype.example",
+        )
+        self.assertEqual(command, [
+            "gcloud", "auth", "print-identity-token", "--impersonate-service-account",
+            "promoter@clasflo-live-load-testing.iam.gserviceaccount.com",
+            "--audiences", "https://clasflo-release-prototype.example", "--include-email",
+        ])
+        for account, audience in (("attacker@example.com", "https://service.example"),
+                                  ("promoter@example.com", "http://service.example")):
+            with self.subTest(account=account), self.assertRaisesRegex(ValueError, "identity parameters"):
+                identity_token_command(account, audience)
 
     def test_no_migration_diff_passes_without_historical_reconciliation(self):
         result = schema_check(self.baseline, self.candidate, self.root)
