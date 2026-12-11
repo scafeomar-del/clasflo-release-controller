@@ -130,6 +130,44 @@ def candidate_file_sha256(candidate_sha, path, repo_root):
     return hashlib.sha256(blob).hexdigest()
 
 
+def normalize_artifact_digest(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+        return "sha256:" + value
+    if isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        return value
+    return None
+
+
+def git_blob_sha256(commit_sha, path, repo_root):
+    if not SHA_RE.fullmatch(commit_sha or "") or not isinstance(path, str) or path.startswith("/"):
+        raise ValueError("candidate source identity is invalid")
+    blob = run_git(repo_root, "show", f"{commit_sha}:{path}").stdout
+    return hashlib.sha256(blob).hexdigest()
+
+
+def verified_source_file_sha256(commit_sha, path, repo_root, token, repo_full_name):
+    """Hash a prior PR source file via GitHub when squash merging omitted its Git object."""
+    try:
+        return git_blob_sha256(commit_sha, path, repo_root)
+    except subprocess.CalledProcessError:
+        if not token or not repo_full_name:
+            raise ValueError("prior migration source is unavailable for workflow identity verification")
+    encoded_path = urllib.parse.quote(path, safe="/")
+    encoded_ref = urllib.parse.quote(commit_sha, safe="")
+    payload = _github_get_json(
+        f"https://api.github.com/repos/{repo_full_name}/contents/{encoded_path}?ref={encoded_ref}",
+        token)
+    if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+        raise ValueError("GitHub did not return the exact prior migration workflow source")
+    try:
+        source = base64.b64decode(payload["content"], validate=False)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("GitHub returned an invalid prior migration workflow source") from exc
+    if len(source) > 2 * 1024 * 1024:
+        raise ValueError("prior migration workflow source exceeds the configured size limit")
+    return hashlib.sha256(source).hexdigest()
+
+
 def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
                  github_token=None, repo_full_name=None, *,
                  expected_repository_id=None, expected_actor_id=None):
@@ -142,7 +180,7 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
         if (evidence is None and expected_repository_id is not None
                 and expected_actor_id is not None):
             evidence = discover_schema_evidence(
-                candidate_sha, github_token, repo_full_name,
+                candidate_sha, repo_root, github_token, repo_full_name,
                 expected_repository_id=expected_repository_id,
                 expected_actor_id=expected_actor_id,
             )
@@ -189,13 +227,26 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
     }
     if not isinstance(evidence, dict) or not evidence_keys.issubset(evidence):
         raise ValueError("candidate schema changes have no complete independent evidence")
-    if evidence.get("independent_verification") is not True or evidence.get("candidate_sha") != candidate_sha:
-        raise ValueError("candidate schema evidence is not bound to the exact source")
+    evidence_source_sha = evidence.get("candidate_sha")
+    if (evidence.get("independent_verification") is not True
+            or not SHA_RE.fullmatch(evidence_source_sha or "")):
+        raise ValueError("candidate schema evidence is not bound to an exact verified source")
     evidence_rows = evidence.get("verified_migrations")
     if (not isinstance(evidence_rows, list) or len(changes) != len(verified)
-            or len(changes) != len(evidence_rows)):
+            or len(evidence_rows) < len(changes)):
         raise ValueError("candidate schema evidence is incomplete")
-    for change, result_row, evidence_row in zip(changes, verified, evidence_rows):
+    evidence_by_path = {}
+    for evidence_row in evidence_rows:
+        if (not isinstance(evidence_row, dict)
+                or set(evidence_row) != {"version", "name", "path", "source_commit", "sha256"}
+                or not isinstance(evidence_row.get("path"), str)
+                or evidence_row["path"] in evidence_by_path
+                or evidence_row.get("source_commit") != evidence_source_sha
+                or not SHA_RE.fullmatch(evidence_row.get("source_commit", ""))
+                or not HEX_RE.fullmatch(evidence_row.get("sha256", ""))):
+            raise ValueError("independent migration evidence contains an invalid source record")
+        evidence_by_path[evidence_row["path"]] = evidence_row
+    for change, result_row in zip(changes, verified):
         if (not isinstance(change, dict) or set(change) != {"status", "path"}
                 or change.get("status") != "A"):
             raise ValueError("only new migration files can be represented as verified schema changes")
@@ -209,12 +260,12 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
                 or result_row.get("name") != match.group(2)
                 or not HEX_RE.fullmatch(result_row.get("sha256", ""))):
             raise ValueError("verified schema migration does not match its exact path and hash")
+        evidence_row = evidence_by_path.get(change["path"])
         if (not isinstance(evidence_row, dict)
-                or set(evidence_row) != {"version", "name", "path", "source_commit", "sha256"}
                 or evidence_row.get("version") != result_row["version"]
                 or evidence_row.get("name") != result_row["name"]
                 or evidence_row.get("path") != result_row["path"]
-                or evidence_row.get("source_commit") != candidate_sha
+                or evidence_row.get("source_commit") != evidence_source_sha
                 or evidence_row.get("sha256") != result_row["sha256"]):
             raise ValueError("independent migration evidence does not match the verified candidate source")
     verification = evidence.get("verification")
@@ -224,14 +275,14 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
     }
     if (not isinstance(verification, dict)
             or not verification_keys.issubset(verification)
-            or verification.get("head_sha") != candidate_sha):
+            or verification.get("head_sha") != evidence_source_sha):
         raise ValueError("candidate schema evidence verification metadata is incomplete")
     if (type(verification.get("run_id")) is not int
             or type(verification.get("artifact_id")) is not int
             or type(verification.get("run_attempt")) is not int
             or type(verification.get("workflow_id")) is not int
             or not SHA_RE.fullmatch(verification.get("head_sha", ""))
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", verification.get("artifact_digest", ""))
+            or normalize_artifact_digest(verification.get("artifact_digest")) is None
             or not all(isinstance(verification.get(key), str) and verification[key]
                        for key in ("event", "workflow_path", "artifact_name"))
             or not all(str(verification.get(key, "")).isdigit()
@@ -304,9 +355,28 @@ def _read_single_artifact_file(archive_bytes, expected_name):
         raise ValueError("schema evidence artifact is invalid") from exc
 
 
-def discover_schema_evidence(candidate_sha, token, repo_full_name, *,
+def _merged_main_pr(run, token, repo_full_name, expected_repository_id):
+    branch = run.get("head_branch", "")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", branch) or ".." in branch.split("/"):
+        return False
+    owner = repo_full_name.split("/", 1)[0]
+    head = urllib.parse.quote(f"{owner}:{branch}", safe="")
+    prs = _github_get_json(
+        f"https://api.github.com/repos/{repo_full_name}/pulls?head={head}&state=all&per_page=100",
+        token)
+    return any(
+        pr.get("merged_at")
+        and pr.get("head", {}).get("sha") == run.get("head_sha")
+        and pr.get("base", {}).get("ref") == "main"
+        and str(pr.get("base", {}).get("repo", {}).get("id", "")) == str(expected_repository_id)
+        and str(pr.get("head", {}).get("repo", {}).get("id", "")) == str(expected_repository_id)
+        for pr in prs if isinstance(pr, dict)
+    )
+
+
+def discover_schema_evidence(candidate_sha, repo_root, token, repo_full_name, *,
                              expected_repository_id, expected_actor_id):
-    """Fetch evidence only from the fixed migration workflow on the exact main SHA."""
+    """Fetch evidence from a trusted run whose migration SQL is unchanged in the candidate."""
     if (not token or not repo_full_name or "/" not in repo_full_name
             or not str(expected_repository_id).isdigit()
             or not str(expected_actor_id).isdigit()
@@ -321,18 +391,35 @@ def discover_schema_evidence(candidate_sha, token, repo_full_name, *,
         raise ValueError("the configured migration evidence workflow is missing or inactive")
     runs = _github_get_json(
         f"{api}/repos/{repo_full_name}/actions/workflows/{workflow_id}/runs"
-        f"?head_sha={candidate_sha}&branch=main&event=workflow_dispatch&status=completed&per_page=100",
-        token).get("workflow_runs", [])
+        "?status=completed&per_page=100", token).get("workflow_runs", [])
+
+    def exact_or_reviewed_main_run(run):
+        event = run.get("event")
+        if event == "workflow_dispatch":
+            return run.get("head_sha") == candidate_sha and run.get("head_branch") == "main"
+        return event == "pull_request" and _merged_main_pr(
+            run, token, repo_full_name, expected_repository_id)
+
+    def has_same_workflow_source(run):
+        source_sha = run.get("head_sha", "")
+        if not SHA_RE.fullmatch(source_sha):
+            return False
+        try:
+            return (verified_source_file_sha256(
+                        source_sha, MIGRATION_EVIDENCE_WORKFLOW, repo_root, token, repo_full_name)
+                    == git_blob_sha256(candidate_sha, MIGRATION_EVIDENCE_WORKFLOW, repo_root))
+        except (subprocess.CalledProcessError, ValueError):
+            return False
+
     matching = [run for run in runs if
-                run.get("head_sha") == candidate_sha
-                and run.get("status") == "completed"
+                run.get("status") == "completed"
                 and run.get("conclusion") == "success"
-                and run.get("event") == "workflow_dispatch"
                 and run.get("workflow_id") == workflow_id
                 and run.get("path") == MIGRATION_EVIDENCE_WORKFLOW
                 and str((run.get("repository") or {}).get("id", "")) == str(expected_repository_id)
                 and str((run.get("actor") or {}).get("id", "")) == str(expected_actor_id)
-                and run.get("head_branch") == "main"]
+                and exact_or_reviewed_main_run(run)
+                and has_same_workflow_source(run)]
     if not matching:
         raise ValueError("no successful trusted migration verification run exists for this exact source SHA")
     matching.sort(key=lambda row: (row.get("run_number", 0), row.get("run_attempt", 0)), reverse=True)
@@ -356,9 +443,9 @@ def discover_schema_evidence(candidate_sha, token, repo_full_name, *,
         raise ValueError("schema evidence artifact has no authenticated run metadata")
     expected = {
         "run_id": run["id"], "run_attempt": run.get("run_attempt"),
-        "head_sha": candidate_sha, "workflow_id": workflow_id,
+        "head_sha": run["head_sha"], "workflow_id": workflow_id,
         "workflow_path": MIGRATION_EVIDENCE_WORKFLOW,
-        "event": "workflow_dispatch", "repository_id": str(expected_repository_id),
+        "event": run["event"], "repository_id": str(expected_repository_id),
         "actor_id": str(expected_actor_id),
     }
     for key, value in expected.items():
@@ -394,10 +481,10 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
     run_id = verification.get("run_id")
     artifact_id = verification.get("artifact_id")
     run_head_sha = verification.get("head_sha")
-    artifact_digest = verification.get("artifact_digest")
+    artifact_digest = normalize_artifact_digest(verification.get("artifact_digest"))
     if (not isinstance(run_id, int) or not isinstance(artifact_id, int)
             or not SHA_RE.fullmatch(run_head_sha or "")
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest or "")):
+            or artifact_digest is None):
         raise ValueError("schema evidence has invalid run or artifact identifiers")
     api = "https://api.github.com"
     run = _github_get_json(
@@ -405,14 +492,20 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
     expected = {
         "id": run_id, "head_sha": run_head_sha, "status": "completed",
         "conclusion": "success", "run_attempt": verification.get("run_attempt"),
-        "event": "workflow_dispatch",
+        "event": verification.get("event"),
         "workflow_id": verification.get("workflow_id"),
         "path": MIGRATION_EVIDENCE_WORKFLOW,
-        "head_branch": "main",
     }
     for key, value in expected.items():
         if value is None or run.get(key) != value:
             raise ValueError(f"migration verification run does not match: {key}")
+    if (run.get("event") == "workflow_dispatch" and run.get("head_branch") != "main"):
+        raise ValueError("migration verification dispatch did not run on main")
+    if run.get("event") == "pull_request":
+        if not _merged_main_pr(run, token, repo_full_name, expected_repository_id):
+            raise ValueError("migration verification pull request is not from the trusted repository into main")
+    elif run.get("event") != "workflow_dispatch":
+        raise ValueError("migration verification used an unsupported event")
     repository_id = str(run.get("repository", {}).get("id", ""))
     actor_id = str(run.get("actor", {}).get("id", ""))
     if (repository_id != str(expected_repository_id if expected_repository_id is not None
@@ -460,11 +553,16 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
                            expected_repository_id=None, expected_actor_id=None):
     if not isinstance(evidence, dict) or evidence.get("independent_verification") is not True:
         raise ValueError("schema changes need independently verified migration evidence")
-    if evidence.get("candidate_sha") != candidate_sha:
-        raise ValueError("schema evidence candidate commit differs from the exact selected commit")
+    evidence_source_sha = evidence.get("candidate_sha")
+    if not SHA_RE.fullmatch(evidence_source_sha or ""):
+        raise ValueError("schema evidence is not bound to an exact source commit")
     verification = evidence.get("verification")
-    if not isinstance(verification, dict) or verification.get("head_sha") != candidate_sha:
-        raise ValueError("migration verification run is not tied to the exact selected source")
+    if not isinstance(verification, dict) or verification.get("head_sha") != evidence_source_sha:
+        raise ValueError("migration verification run is not tied to its exact evidence source")
+    if (verified_source_file_sha256(evidence_source_sha, MIGRATION_EVIDENCE_WORKFLOW,
+                                    repo_root, github_token, repo_full_name)
+            != git_blob_sha256(candidate_sha, MIGRATION_EVIDENCE_WORKFLOW, repo_root)):
+        raise ValueError("migration evidence workflow changed after its verification run")
     records = evidence.get("verified_migrations")
     if not isinstance(records, list):
         raise ValueError("schema evidence is missing exact candidate migration records")
@@ -474,17 +572,23 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
             raise ValueError("schema evidence has a malformed source record")
         path = row.get("path")
         digest = row.get("sha256")
-        if path in by_path or not isinstance(path, str):
+        if not isinstance(path, str) or path in by_path:
             raise ValueError("schema evidence has a duplicate or invalid source path")
-        if row.get("source_commit") != candidate_sha:
+        if row.get("source_commit") != evidence_source_sha:
             raise ValueError("schema evidence source commit differs from the approved candidate")
         if not SHA_RE.fullmatch(row.get("source_commit", "")):
             raise ValueError("schema evidence does not pin an exact source commit")
         if not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
             raise ValueError("schema evidence has an invalid source hash")
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql", path)
+        if not match or row.get("version") != match.group(1) or row.get("name") != match.group(2):
+            raise ValueError("schema evidence migration identity does not match its exact path")
+        actual_digest = candidate_file_sha256(candidate_sha, path, repo_root)
+        if actual_digest != digest:
+            raise ValueError(f"candidate migration hash differs from verified source: {path}")
         by_path[path] = (row.get("version"), row.get("name"), digest)
     verified = []
-    expected_hashes = []
+    expected_hashes = [row[2] for row in by_path.values()]
     for change in changes:
         if change["status"] != "A":
             raise ValueError("only new migration files may use focused schema evidence")
@@ -496,14 +600,8 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
                              change["path"])
         if not match or version != match.group(1) or name != match.group(2):
             raise ValueError("schema evidence migration identity does not match its exact path")
-        actual_digest = candidate_file_sha256(candidate_sha, change["path"], repo_root)
-        if actual_digest != expected_digest:
-            raise ValueError(f"candidate migration hash differs from verified source: {change['path']}")
-        expected_hashes.append(actual_digest)
         verified.append({"path": change["path"], "version": version,
-                         "name": name, "sha256": actual_digest})
-    if len(by_path) != len(changes):
-        raise ValueError("schema evidence includes migrations outside this exact candidate")
+                         "name": name, "sha256": expected_digest})
     _verify_migration_test_run(
         evidence, github_token, repo_full_name, expected_hashes,
         expected_repository_id=expected_repository_id,

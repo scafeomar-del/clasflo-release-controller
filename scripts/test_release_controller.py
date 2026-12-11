@@ -203,6 +203,9 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.email", "controller-test@example.invalid")
         self.git("config", "user.name", "Controller Test")
+        workflow_path = self.root / ".github/workflows/fortune-frenzy-migration-verification.yml"
+        workflow_path.parent.mkdir(parents=True)
+        workflow_path.write_text("name: trusted migration verifier\n", encoding="utf-8")
         (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-m", "baseline")
@@ -565,7 +568,7 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("add", MIGRATION)
         self.git("commit", "-m", "add migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        with self.assertRaisesRegex(ValueError, "exact selected commit"):
+        with self.assertRaisesRegex(ValueError, "tied to its exact evidence source"):
             schema_check(self.baseline, candidate, self.root, {
                 "independent_verification": True,
                 "candidate_sha": "e" * 40,
@@ -655,7 +658,7 @@ class ReleaseControllerTests(unittest.TestCase):
                          "read-token", "owner/repo")
 
         mismatched_source = {**evidence, "candidate_sha": "e" * 40}
-        with self.assertRaisesRegex(ValueError, "differs from the exact selected commit"):
+        with self.assertRaisesRegex(ValueError, "tied to its exact evidence source"):
             schema_check(self.baseline, candidate, self.root, mismatched_source,
                          "read-token", "owner/repo")
 
@@ -678,7 +681,15 @@ class ReleaseControllerTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_bytes(SQL)
         self.git("add", MIGRATION)
-        self.git("commit", "-m", "add migration")
+        self.git("commit", "-m", "PR verified migration source")
+        evidence_source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        # Model GitHub's squash merge: main contains the exact verified bytes,
+        # but the resulting commit is not a descendant of the PR head.
+        self.git("checkout", self.baseline, "-b", "squash-merged-main")
+        (self.root / MIGRATION).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / MIGRATION).write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "squash merge verified migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
         sql_hash = hashlib.sha256(SQL).hexdigest()
 
@@ -693,18 +704,18 @@ class ReleaseControllerTests(unittest.TestCase):
         migration_digest = "sha256:" + hashlib.sha256(migration_archive).hexdigest()
         evidence = {
             "independent_verification": True,
-            "candidate_sha": candidate,
+            "candidate_sha": evidence_source,
             "verified_migrations": [{
                 "version": "20990101000000", "name": "trial", "path": MIGRATION,
-                "source_commit": candidate, "sha256": sql_hash,
+                "source_commit": evidence_source, "sha256": sql_hash,
             }],
             "verification": {
-                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
-                "event": "workflow_dispatch", "workflow_id": 88,
+                "run_id": 77, "head_sha": evidence_source, "run_attempt": 1,
+                "event": "pull_request", "workflow_id": 88,
                 "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
                 "repository_id": 100, "actor_id": 200, "artifact_id": 99,
                 "artifact_name": "fortune-frenzy-migration-verification-77",
-                "artifact_digest": migration_digest,
+                "artifact_digest": migration_digest.removeprefix("sha256:"),
             },
         }
         manifest_archive = zip_bytes("fortune-frenzy-evidence.json", json.dumps(evidence))
@@ -712,23 +723,32 @@ class ReleaseControllerTests(unittest.TestCase):
         workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
                     "state": "active"}
         trusted_run = {
-            "id": 77, "run_number": 4, "head_sha": candidate, "status": "completed",
-            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
+            "id": 77, "run_number": 4, "head_sha": evidence_source, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "pull_request",
             "workflow_id": 88,
             "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-            "head_branch": "main", "repository": {"id": 100}, "actor": {"id": 200},
+            "head_branch": "feature", "repository": {"id": 100}, "actor": {"id": 200},
+            "pull_requests": [{
+                "base": {"ref": "main", "repo": {"id": 100}},
+                "head": {"sha": evidence_source, "repo": {"id": 100}},
+            }],
         }
         manifest_artifact = {
             "id": 101, "name": "fortune-frenzy-schema-evidence-77",
             "expired": False, "digest": manifest_digest,
         }
+        merged_pr = [{
+            "merged_at": "2026-12-11T00:50:47Z",
+            "head": {"sha": evidence_source, "repo": {"id": 100}},
+            "base": {"ref": "main", "repo": {"id": 100}},
+        }]
         migration_artifact = {
             "id": 99, "name": "fortune-frenzy-migration-verification-77",
             "expired": False, "digest": migration_digest,
         }
         with patch("release_controller._github_get_json", side_effect=[
-                workflow, {"workflow_runs": [trusted_run]},
-                {"artifacts": [manifest_artifact]}, trusted_run,
+                workflow, {"workflow_runs": [trusted_run]}, merged_pr,
+                {"artifacts": [manifest_artifact]}, trusted_run, merged_pr,
                 {"artifacts": [migration_artifact]}]), \
              patch("release_controller._github_get_bytes",
                    side_effect=[manifest_archive, migration_archive]):
@@ -739,7 +759,7 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
 
     def test_automatic_schema_evidence_rejects_untrusted_actor_and_wrong_artifact_name(self):
-        candidate = "a" * 40
+        candidate = self.baseline
         workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
                     "state": "active"}
         untrusted_run = {
@@ -751,7 +771,7 @@ class ReleaseControllerTests(unittest.TestCase):
         with patch("release_controller._github_get_json", side_effect=[
                 workflow, {"workflow_runs": [untrusted_run]}]):
             with self.assertRaisesRegex(ValueError, "no successful trusted migration verification"):
-                discover_schema_evidence(candidate, "read-token", "owner/repo",
+                discover_schema_evidence(candidate, self.root, "read-token", "owner/repo",
                                          expected_repository_id="100", expected_actor_id="200")
 
         trusted_run = {**untrusted_run, "actor": {"id": 200}}
@@ -760,7 +780,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 {"artifacts": [{"id": 101, "name": "substituted-artifact",
                                 "expired": False, "digest": "sha256:" + "a" * 64}]}]):
             with self.assertRaisesRegex(ValueError, "no unique, retained schema evidence artifact"):
-                discover_schema_evidence(candidate, "read-token", "owner/repo",
+                discover_schema_evidence(candidate, self.root, "read-token", "owner/repo",
                                          expected_repository_id="100", expected_actor_id="200")
 
     def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
