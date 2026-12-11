@@ -359,7 +359,7 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertIn("--to-revisions=stable-001=100", calls[-1][0])
         restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)), [],
                         "trial", "isolated", "us-east1")
-        self.assertIn("--to-latest=0", calls[-1][0])
+        self.assertEqual(len(calls), 1)  # A no-traffic new service is already safely dark.
 
     def test_duplicate_candidate_branch_or_image_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "candidate already exists"):
@@ -628,7 +628,8 @@ class ReleaseControllerTests(unittest.TestCase):
             if args[:4] == ["gcloud", "run", "services", "describe"]:
                 return json.dumps({"status": {
                     "url": "https://service.example",
-                    "traffic": [{"tag": "approved-candidate", "url": "https://candidate.example"}],
+                    "traffic": [{"tag": "approved-candidate", "revisionName": "candidate-002",
+                                 "url": "https://candidate.example"}],
                 }})
             if args[:3] == ["gcloud", "auth", "print-identity-token"]:
                 return "fake-identity-token"
@@ -694,6 +695,9 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(cloud_mutations, ["deploy", "update-traffic"])
         deploy = next(args for args in calls if args[:3] == ["gcloud", "run", "deploy"])
         self.assertIn("--no-traffic", deploy)
+        traffic = next(args for args in calls if args[:4] == ["gcloud", "run", "services", "update-traffic"])
+        self.assertIn("--to-revisions=candidate-002=100", traffic)
+        self.assertNotIn("--to-latest=100", traffic)
 
     def test_schema_evidence_rejects_failed_or_substituted_run_and_artifact(self):
         path = self.root / MIGRATION
