@@ -25,8 +25,10 @@ from release_controller import (
     validate_schema_result,
     reverify_manifest_schema,
     verify_artifact_provenance,
+    slsa_verifier_compatible_payload,
     verify_build_record,
     select_build_record,
+    select_reusable_build,
     verify_human_authorization,
     fetch_merged_pr_for_commit,
     verify_manifest_controller_pins,
@@ -572,7 +574,7 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(promote_release, "run", side_effect=fake_run), \
              patch.object(promote_release, "fetch_merged_pr_for_commit", return_value=pr), \
              patch.object(promote_release, "verify_build_record") as verify_build, \
-             patch.object(promote_release, "verify_artifact_provenance") as verify_provenance, \
+             patch.object(promote_release, "slsa_verifier_compatible_payload", return_value={}) as verify_provenance, \
              patch.object(promote_release.subprocess, "run", side_effect=fake_subprocess_run), \
              patch("release_controller._github_get_json",
                    side_effect=[run_payload, artifacts_payload]), \
@@ -922,89 +924,162 @@ class ReleaseControllerTests(unittest.TestCase):
                                 source_archive_sha256=ARCHIVE_SHA,
                                 image_tag="candidate-1")
 
-    def test_artifact_provenance_must_bind_cloud_build_id_and_digest(self):
-        payload = {
-            "image_summary": {
-                "digest": DIGEST,
-                "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
+    def _reusable_build_fixture(self):
+        tag = f"candidate-{SOURCE_SHA[:12]}-10-1"
+        source_uri = f"gs://demo-source/release-candidates/{SOURCE_SHA}/{tag}.tar.gz"
+        staged_object = f"cloud-build-staging/{SOURCE_SHA}/{tag}/staged.tar.gz"
+        resolved_uri = f"gs://demo-source/{staged_object}#7"
+        return {
+            "id": BUILD_ID, "status": "SUCCESS",
+            "substitutions": {"_SOURCE_SHA": SOURCE_SHA,
+                               "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                               "_IMAGE_TAG": tag},
+            "source": {"storageSource": {"bucket": "demo-source",
+                                            "object": staged_object,
+                                            "generation": "7"}},
+            "sourceProvenance": {
+                "resolvedStorageSource": {"bucket": "demo-source",
+                                           "object": staged_object},
+                "fileHashes": {resolved_uri: {"fileHash": [{
+                    "type": "SHA256",
+                    "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode(),
+                }]}},
             },
-            "provenance_summary": {"provenance": [{
-                "build": {"inTotoSlsaProvenanceV1": {
-                    "predicate": {
-                        "buildDefinition": {
-                            "buildInvocationID": f"https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/{BUILD_ID}",
-                            "externalParameters": {"substitutions": {
-                                "_SOURCE_SHA": SOURCE_SHA,
-                                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
-                            }},
-                            "resolvedDependencies": [{
-                                "uri": SOURCE_URI + "#1",
-                                "digest": {"sha256": ARCHIVE_SHA},
-                            }],
-                        },
-                        "runDetails": {"builder": {
-                            "id": "https://cloudbuild.googleapis.com/GoogleHostedWorker"
-                        }},
-                    },
-                    "subject": [{"digest": {"sha256": "b" * 64}}],
-                }},
-                "envelope": {"payload": "signed", "signatures": [{"sig": "signed"}]},
-            }]},
+            "steps": [
+                {"name": "gcr.io/cloud-builders/gsutil",
+                 "args": ["cp", source_uri, "/workspace/source.tar.gz"]},
+                {"name": "gcr.io/cloud-builders/gcloud",
+                 "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
+            ],
+            "results": {"images": [{"name": f"{IMAGE_URI}:{tag}", "digest": DIGEST}]},
         }
-        verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                   build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
-                                   source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                   source_uri=SOURCE_URI)
-        payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["buildInvocationID"] = "projects/other/locations/us-east1/builds/build-1"
-        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
-            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
-                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                       source_uri=SOURCE_URI)
-        payload["image_summary"]["digest"] = "sha256:" + "d" * 64
-        with self.assertRaisesRegex(ValueError, "different image digest"):
-            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
-                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                       source_uri=SOURCE_URI)
 
-    def test_legacy_cloud_build_provenance_accepts_verified_staging_material(self):
-        staged_uri = f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz#7"
-        payload = {
-            "image_summary": {
-                "digest": DIGEST,
-                "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}",
-            },
-            "provenance_summary": {"provenance": [{
-                "build": {"intotoStatement": {
-                    "predicateType": "https://slsa.dev/provenance/v0.1",
-                    "subject": [{"digest": {"sha256": "b" * 64}}],
-                    "slsaProvenance": {
-                        "metadata": {"buildInvocationId": BUILD_ID},
-                        "materials": [{"uri": staged_uri,
-                                       "digest": {"sha256": ARCHIVE_SHA}}],
-                        "recipe": {"arguments": {
-                            "name": "projects/123456789/locations/us-east1/builds/build-1",
-                            "substitutions": {
-                                "_SOURCE_SHA": SOURCE_SHA,
-                                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
-                            },
-                        }},
-                    },
-                }},
-                "envelope": {"payload": "signed", "signatures": [{"sig": "signed"}]},
-            }]},
-        }
-        verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                   build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
-                                   source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                   source_uri=SOURCE_URI, resolved_source_uri=staged_uri)
-        payload["provenance_summary"]["provenance"][0]["build"]["intotoStatement"]["slsaProvenance"]["materials"][0]["digest"]["sha256"] = "d" * 64
-        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
-            verify_artifact_provenance(payload, image_uri=IMAGE_URI, digest=DIGEST,
-                                       build_id=BUILD_ID, project_id="demo", project_number="123456789", region="us-east1",
-                                       source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
-                                       source_uri=SOURCE_URI)
+    def test_reuse_existing_build_requires_exact_immutable_source_and_digest(self):
+        build = self._reusable_build_fixture()
+        selected = select_reusable_build(
+            build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+            source_sha=SOURCE_SHA, source_bucket="demo-source")
+        self.assertEqual(selected["image_digest"], DIGEST)
+        self.assertEqual(selected["source_archive_sha256"], ARCHIVE_SHA)
+        self.assertTrue(selected["resolved_source_uri"].startswith("gs://demo-source/cloud-build-staging/"))
+
+        for mutate, message in (
+            (lambda row: row.update(status="FAILURE"), "missing, unsuccessful"),
+            (lambda row: row["substitutions"].update(_SOURCE_SHA="d" * 40), "exact source commit"),
+            (lambda row: row["results"]["images"][0].update(digest="latest"), "immutable image digest"),
+            (lambda row: row["steps"][0]["args"].__setitem__(1, "gs://other/source.tar.gz"), "exact candidate path"),
+        ):
+            invalid = self._reusable_build_fixture()
+            mutate(invalid)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                select_reusable_build(invalid, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                      source_sha=SOURCE_SHA, source_bucket="demo-source")
+
+    def _cloud_build_provenance_fixture(self, config_form="inline", *, legacy=True):
+        build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/123456789/"
+                     f"locations/us-east1/builds/{BUILD_ID}")
+        staged_uri = SOURCE_URI + "#1"
+        substitutions = {"_SOURCE_SHA": SOURCE_SHA,
+                         "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA}
+        if config_form == "inline":
+            config = {"steps": [{"name": "gcr.io/cloud-builders/docker"}],
+                      "options": {"requestedVerifyOption": "VERIFIED"},
+                      "substitutions": substitutions}
+            external = {"buildConfig": base64.b64encode(
+                json.dumps(config, separators=(",", ":")).encode()).decode(),
+                "gcsPath": {"bucket": "demo-source", "object": "source.tar.gz", "generation": 1},
+                "substitutions": {}}
+        else:
+            external = {"buildConfigSource": {
+                "repository": "https://github.com/example/repo",
+                "ref": "a" * 40, "path": "cloudbuild.yaml"},
+                "substitutions": substitutions}
+        v1 = {"build": {"inTotoSlsaProvenanceV1": {
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": "https://cloud.google.com/build/gcb-buildtypes/google-worker/v1",
+                    "externalParameters": external,
+                    "internalParameters": {},
+                    "resolvedDependencies": [{"uri": staged_uri,
+                                               "digest": {"sha256": ARCHIVE_SHA}}]},
+                "runDetails": {
+                    "builder": {"id": "https://cloudbuild.googleapis.com/GoogleHostedWorker"},
+                    "metadata": {"invocationId": build_uri}, "byproducts": []}},
+            "subject": [{"digest": {"sha256": "b" * 64}}]}},
+            "envelope": {"payload": "signed-v1", "signatures": [{"sig": "signed-v1"}]}}
+        records = [v1]
+        if legacy:
+            records.append({"build": {"intotoStatement": {
+                "predicateType": "https://slsa.dev/provenance/v0.1",
+                "subject": [{"digest": {"sha256": "b" * 64}}],
+                "slsaProvenance": {
+                    "builder": {"id": "https://cloudbuild.googleapis.com/GoogleHostedWorker@v0.3"},
+                    "metadata": {"buildInvocationId": build_uri},
+                    "materials": [{"uri": staged_uri, "digest": {"sha256": ARCHIVE_SHA}}],
+                    "recipe": {"arguments": {
+                        "name": "projects/123456789/locations/us-east1/builds/build-1",
+                        "substitutions": substitutions}}}}},
+                "envelope": {"payload": "signed-v0.1", "signatures": [{"sig": "signed-v0.1"}]}})
+        return {"image_summary": {"digest": DIGEST,
+                                  "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}"},
+                "provenance_summary": {"provenance": records}}
+
+    def _verify_cloud_build_fixture(self, payload):
+        return verify_artifact_provenance(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
+    def test_slsa_v1_inline_build_config_and_build_config_source_are_supported(self):
+        for form in ("inline", "source"):
+            with self.subTest(form=form):
+                payload = self._cloud_build_provenance_fixture(form, legacy=False)
+                self.assertIs(self._verify_cloud_build_fixture(payload),
+                              payload["provenance_summary"]["provenance"][0])
+
+    def test_pinned_slsa_cli_receives_validated_legacy_statement_only(self):
+        payload = self._cloud_build_provenance_fixture("inline")
+        compatible = slsa_verifier_compatible_payload(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+        self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
+        self.assertIn("intotoStatement", compatible["provenance_summary"]["provenance"][0]["build"])
+
+    def test_cloud_build_provenance_rejects_malformed_missing_unexpected_and_mismatched_data(self):
+        cases = []
+        missing = self._cloud_build_provenance_fixture("inline", legacy=False)
+        del missing["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"]
+        cases.append((missing, "exactly one of buildConfig"))
+        both = self._cloud_build_provenance_fixture("inline", legacy=False)
+        both["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfigSource"] = {"repository": "https://github.com/example/repo", "ref": "a" * 40, "path": "cloudbuild.yaml"}
+        cases.append((both, "exactly one of buildConfig"))
+        malformed = self._cloud_build_provenance_fixture("inline", legacy=False)
+        malformed["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"] = "%%%"
+        cases.append((malformed, "inline buildConfig is malformed"))
+        unexpected = self._cloud_build_provenance_fixture("inline", legacy=False)
+        encoded = unexpected["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"]
+        config = json.loads(base64.b64decode(encoded))
+        config["unexpectedField"] = True
+        unexpected["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"] = base64.b64encode(json.dumps(config).encode()).decode()
+        cases.append((unexpected, "unexpected structure"))
+        mismatch = self._cloud_build_provenance_fixture("inline", legacy=False)
+        mismatch["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["sha256"] = "d" * 64
+        cases.append((mismatch, "No signed Cloud Build provenance"))
+        wrong_builder = self._cloud_build_provenance_fixture("source", legacy=False)
+        wrong_builder["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["runDetails"]["builder"]["id"] = "https://untrusted.example/builder"
+        cases.append((wrong_builder, "untrusted builder identity"))
+        for payload, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self._verify_cloud_build_fixture(payload)
+
+        wrong_digest = self._cloud_build_provenance_fixture("inline", legacy=False)
+        wrong_digest["image_summary"]["digest"] = "sha256:" + "d" * 64
+        with self.assertRaisesRegex(ValueError, "different image digest"):
+            self._verify_cloud_build_fixture(wrong_digest)
 
 
     def test_human_authorization_fetches_merger_from_full_pr_record(self):
@@ -1091,6 +1166,24 @@ class ReleaseControllerTests(unittest.TestCase):
         changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
         with self.assertRaisesRegex(ValueError, "application or release-control"):
             verify_freshness(self.candidate, changed_commit, self.root)
+
+    def test_freshness_allows_only_pinned_release_caller_updates_after_source(self):
+        files = [".github/workflows/prepare-release-candidate.yml",
+                 ".github/workflows/promote-release-candidate.yml"]
+        for path in files:
+            file_path = self.root / path
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text("uses: controller@reviewed-sha\n", encoding="utf-8")
+        self.git("add", *files)
+        self.git("commit", "-m", "pin the reviewed release controller")
+        workflow_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, workflow_commit, self.root)
+
+        (self.root / ".github/workflows/unrelated.yml").write_text("name: unrelated\n")
+        self.git("add", ".github/workflows/unrelated.yml")
+        self.git("commit", "-m", "change unrelated workflow")
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root)
 
 
 if __name__ == "__main__":

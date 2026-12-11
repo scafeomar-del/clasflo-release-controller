@@ -13,8 +13,9 @@ import time
 from release_controller import (schema_check, discover_schema_evidence,
                                 migration_changes, validate_schema_result,
                                 validate_candidate_manifest,
-                                verify_artifact_provenance, verify_build_record,
-                                reject_duplicate_candidate, select_build_record)
+                                slsa_verifier_compatible_payload, verify_build_record,
+                                reject_duplicate_candidate, select_build_record,
+                                select_reusable_build)
 
 
 def cloud_build_options():
@@ -85,93 +86,106 @@ def main():
         manifest_evidence = evidence if source_result["migration_changes"] else None
         validate_schema_result(source_result, baseline, source_sha, manifest_evidence)
         archive_path = tmp / "source.tar.gz"
-        archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
-                                       check=True, capture_output=True, timeout=120).stdout
-        with tarfile.open(fileobj=__import__("io").BytesIO(archive_bytes), mode="r:") as tar:
-            with tarfile.open(archive_path, mode="w:gz", compresslevel=6) as gz:
-                for member in tar.getmembers():
-                    data = tar.extractfile(member) if member.isfile() else None
-                    gz.addfile(member, data)
-        archive_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-        tag = f"candidate-{source_sha[:12]}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-        object_name = f"release-candidates/{source_sha}/{tag}.tar.gz"
-        source_uri = f"gs://{bucket}/{object_name}"
-        run(["gcloud", "storage", "cp", "--if-generation-match=0",
-             str(archive_path), source_uri], capture=False)
-        substitutions = {
-            "_IMAGE_TAG": tag,
-            "_SOURCE_SHA": source_sha,
-            "_SOURCE_ARCHIVE_SHA256": archive_hash,
-            "_SUPABASE_URL": os.environ["SUPABASE_URL"],
-            "_SUPABASE_KEY": os.environ["SUPABASE_PUBLISHABLE_KEY"],
-            "_EXPECTED_PROJECT_ID": os.environ["EXPECTED_SUPABASE_PROJECT_ID"],
-        }
-        config = {
-            "steps": [
-                {
-                    "name": "gcr.io/cloud-builders/gsutil",
-                    "args": ["cp", source_uri, "/workspace/source.tar.gz"],
-                },
-                {
-                    "name": "gcr.io/cloud-builders/gcloud",
-                    "entrypoint": "bash",
-                    "args": ["-ceu", "echo '${_SOURCE_ARCHIVE_SHA256}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source ${_SOURCE_SHA}'"],
-                },
-                {
-                    "name": "gcr.io/cloud-builders/docker",
-                    "dir": "source",
-                    "args": ["build", "--build-arg", "NEXT_PUBLIC_SUPABASE_URL=${_SUPABASE_URL}",
-                             "--build-arg", "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${_SUPABASE_KEY}",
-                             "--build-arg", "CLASFLO_EXPECTED_SUPABASE_PROJECT_ID=${_EXPECTED_PROJECT_ID}",
-                             "--build-arg", "NEXT_PUBLIC_CLASFLO_CLOUD_RUN_TEST_ORIGIN=",
-                             "--tag", f"{image_uri}:${{_IMAGE_TAG}}", "."],
-                },
-            ],
-            "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
-            "options": cloud_build_options(),
-            "substitutions": substitutions,
-        }
-        config_path = tmp / "cloudbuild.json"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-        build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
-        if not build_service_account.startswith("projects/"):
-            build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
-        run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
-             "--region", region, "--config", str(config_path),
-             "--service-account", build_service_account,
-             "--gcs-source-staging-dir",
-             f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
-             "--format=json", "--quiet"], timeout=7200)
-        builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
-                                 "--region", region, "--limit", "100", "--format=json"]))
-        try:
-            build = select_build_record(builds, source_sha=source_sha,
-                                        source_archive_sha256=archive_hash, image_tag=tag)
-        except ValueError as exc:
-            raise SystemExit(str(exc))
-        build_id = build.get("id")
-        if not build_id:
-            raise SystemExit("Cloud Build list returned a matching record without an ID")
-        result_rows = build.get("results", {}).get("images", [])
-        row = next((x for x in result_rows if x.get("name") == f"{image_uri}:{tag}"), None)
-        if not row or not row.get("digest"):
-            raise SystemExit("successful build did not report an immutable image digest")
-        digest = row["digest"]
-        resolved_source_uri = verify_build_record(
-            build, build_id=build_id, image_uri=image_uri, digest=digest,
-            source_sha=source_sha, source_archive_sha256=archive_hash,
-            source_uri=source_uri)
+        reuse_build_id = os.environ.get("REUSE_BUILD_ID", "").strip()
+        if reuse_build_id:
+            build = json.loads(run(["gcloud", "builds", "describe", reuse_build_id,
+                                    "--project", project, "--region", region, "--format=json"]))
+            try:
+                reused = select_reusable_build(
+                    build, build_id=reuse_build_id, image_uri=image_uri,
+                    source_sha=source_sha, source_bucket=bucket,
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            build_id = reused["build_id"]
+            source_uri = reused["source_uri"]
+            archive_hash = reused["source_archive_sha256"]
+            tag = reused["image_tag"]
+            digest = reused["image_digest"]
+            resolved_source_uri = reused["resolved_source_uri"]
+            run(["gcloud", "storage", "cp", source_uri, str(archive_path)], capture=False)
+            if hashlib.sha256(archive_path.read_bytes()).hexdigest() != archive_hash:
+                raise SystemExit("reusable source archive does not match the successful build record")
+        else:
+            archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
+                                           check=True, capture_output=True, timeout=120).stdout
+            with tarfile.open(fileobj=__import__("io").BytesIO(archive_bytes), mode="r:") as tar:
+                with tarfile.open(archive_path, mode="w:gz", compresslevel=6) as gz:
+                    for member in tar.getmembers():
+                        data = tar.extractfile(member) if member.isfile() else None
+                        gz.addfile(member, data)
+            archive_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            tag = f"candidate-{source_sha[:12]}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+            object_name = f"release-candidates/{source_sha}/{tag}.tar.gz"
+            source_uri = f"gs://{bucket}/{object_name}"
+            run(["gcloud", "storage", "cp", "--if-generation-match=0",
+                 str(archive_path), source_uri], capture=False)
+            substitutions = {
+                "_IMAGE_TAG": tag,
+                "_SOURCE_SHA": source_sha,
+                "_SOURCE_ARCHIVE_SHA256": archive_hash,
+                "_SUPABASE_URL": os.environ["SUPABASE_URL"],
+                "_SUPABASE_KEY": os.environ["SUPABASE_PUBLISHABLE_KEY"],
+                "_EXPECTED_PROJECT_ID": os.environ["EXPECTED_SUPABASE_PROJECT_ID"],
+            }
+            config = {
+                "steps": [
+                    {"name": "gcr.io/cloud-builders/gsutil",
+                     "args": ["cp", source_uri, "/workspace/source.tar.gz"]},
+                    {"name": "gcr.io/cloud-builders/gcloud", "entrypoint": "bash",
+                     "args": ["-ceu", "echo '${_SOURCE_ARCHIVE_SHA256}  /workspace/source.tar.gz' | sha256sum -c - && mkdir -p /workspace/source && tar -xzf /workspace/source.tar.gz -C /workspace/source && echo 'Building exact source ${_SOURCE_SHA}'"]},
+                    {"name": "gcr.io/cloud-builders/docker", "dir": "source",
+                     "args": ["build", "--build-arg", "NEXT_PUBLIC_SUPABASE_URL=${_SUPABASE_URL}",
+                              "--build-arg", "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${_SUPABASE_KEY}",
+                              "--build-arg", "CLASFLO_EXPECTED_SUPABASE_PROJECT_ID=${_EXPECTED_PROJECT_ID}",
+                              "--build-arg", "NEXT_PUBLIC_CLASFLO_CLOUD_RUN_TEST_ORIGIN=",
+                              "--tag", f"{image_uri}:${{_IMAGE_TAG}}", "."]},
+                ],
+                "images": [f"{image_uri}:${{_IMAGE_TAG}}"],
+                "options": cloud_build_options(),
+                "substitutions": substitutions,
+            }
+            config_path = tmp / "cloudbuild.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            build_service_account = os.environ["BUILD_SERVICE_ACCOUNT"]
+            if not build_service_account.startswith("projects/"):
+                build_service_account = f"projects/{project}/serviceAccounts/{build_service_account}"
+            run(["gcloud", "beta", "builds", "submit", source_uri, "--project", project,
+                 "--region", region, "--config", str(config_path),
+                 "--service-account", build_service_account,
+                 "--gcs-source-staging-dir",
+                 f"gs://{bucket}/cloud-build-staging/{source_sha}/{tag}",
+                 "--format=json", "--quiet"], timeout=7200)
+            builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
+                                     "--region", region, "--limit", "100", "--format=json"]))
+            try:
+                build = select_build_record(builds, source_sha=source_sha,
+                                            source_archive_sha256=archive_hash, image_tag=tag)
+            except ValueError as exc:
+                raise SystemExit(str(exc))
+            build_id = build.get("id")
+            if not build_id:
+                raise SystemExit("Cloud Build list returned a matching record without an ID")
+            result_rows = build.get("results", {}).get("images", [])
+            row = next((x for x in result_rows if x.get("name") == f"{image_uri}:{tag}"), None)
+            if not row or not row.get("digest"):
+                raise SystemExit("successful build did not report an immutable image digest")
+            digest = row["digest"]
+            resolved_source_uri = verify_build_record(
+                build, build_id=build_id, image_uri=image_uri, digest=digest,
+                source_sha=source_sha, source_archive_sha256=archive_hash,
+                source_uri=source_uri)
         describe = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                   f"{image_uri}@{digest}", "--project", project,
                                   "--show-provenance", "--format=json"]))
+        cli_provenance = slsa_verifier_compatible_payload(
+            describe, image_uri=image_uri, digest=digest, build_id=build_id,
+            project_id=project, project_number=project_number, region=region,
+            source_sha=source_sha, source_archive_sha256=archive_hash,
+            source_uri=source_uri, resolved_source_uri=resolved_source_uri,
+        )
         provenance_path = tmp / "provenance.json"
-        provenance_path.write_text(json.dumps(describe), encoding="utf-8")
-        verify_artifact_provenance(describe, image_uri=image_uri, digest=digest,
-                                   build_id=build_id, project_id=project, project_number=project_number,
-                                   region=region,
-                                   source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri,
-                                   resolved_source_uri=resolved_source_uri)
+        provenance_path.write_text(json.dumps(cli_provenance), encoding="utf-8")
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         env = dict(os.environ, GOBIN=str(bin_dir))
