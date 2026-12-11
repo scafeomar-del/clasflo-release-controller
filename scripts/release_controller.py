@@ -1394,8 +1394,9 @@ def find_resumable_candidate_url(revisions, service_data, image, tag="approved-c
 
 
 def identity_token_command(service_account, audience):
-    if (not isinstance(service_account, str) or not re.fullmatch(
-            r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\\.iam\\.gserviceaccount\\.com", service_account)
+    if (not isinstance(service_account, str) or service_account.count("@") != 1
+            or not re.fullmatch(r"[A-Za-z0-9._+-]+", service_account.split("@", 1)[0])
+            or not service_account.endswith(".iam.gserviceaccount.com")
             or not isinstance(audience, str) or not audience.startswith("https://")):
         raise ValueError("candidate health identity parameters are invalid")
     return ["gcloud", "auth", "print-identity-token", "--impersonate-service-account",
