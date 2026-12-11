@@ -11,6 +11,7 @@ import zipfile
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -20,7 +21,6 @@ from release_controller import (
     classify_paths,
     path_risk,
     schema_check,
-    discover_schema_evidence,
     validate_schema_result,
     reverify_manifest_schema,
     verify_artifact_provenance,
@@ -37,6 +37,7 @@ from release_controller import (
     reject_duplicate_candidate,
     validate_candidate_manifest,
     validate_candidate_pr_paths,
+    validate_production_rehearsal_manifest,
 )
 from prepare_release import cloud_build_options
 import promote_release
@@ -51,12 +52,39 @@ IMAGE_URI = "us-east1-docker.pkg.dev/demo/candidates/clasflo"
 DIGEST = "sha256:" + "b" * 64
 ARCHIVE_SHA = "c" * 64
 SOURCE_URI = f"gs://demo-source/release-candidates/{SOURCE_SHA}/candidate-1.tar.gz"
+PRODUCTION_PROJECT_REF = "project-ref-test"
+EXPECTED_ACTOR_ID = 279347726
+EXPECTED_REPOSITORY_ID = 100
+CONTROLLER_SHA = "e" * 40
 BUILD_STEPS = [
     {"name": "gcr.io/cloud-builders/gsutil",
      "args": ["cp", SOURCE_URI, "/workspace/source.tar.gz"]},
     {"name": "gcr.io/cloud-builders/gcloud",
      "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
 ]
+
+
+def rehearsal_manifest(candidate, baseline, sql_hash):
+    return {
+        "format": "clasflo-production-rehearsal/v1",
+        "candidate_sha": candidate,
+        "schema_baseline_sha": baseline,
+        "rehearsed_source_sha": "9" * 40,
+        "production_project_ref": PRODUCTION_PROJECT_REF,
+        "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+        "schema_fingerprint_sha256": "a" * 64,
+        "migration_ledger_sha256": "b" * 64,
+        "migration_count": 156,
+        "latest_migration": {"version": "20261209235409", "name": "student_passage_highlighting"},
+        "bundle_sha256": "c" * 64,
+        "migrations": [{"path": MIGRATION, "sha256": sql_hash}],
+        "rehearsal": {
+            "passed": True, "restored_production_schema": True,
+            "existing_objects_modified": 0, "existing_objects_removed": 0,
+            "new_objects_outside_scope": 0, "security_checks_passed": True,
+            "synthetic_authorization_check_passed": True,
+        },
+    }
 
 
 class ReleaseControllerTests(unittest.TestCase):
@@ -300,6 +328,32 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(result["migration_changes"], [])
         self.assertEqual(result["verified_migrations"], [])
 
+    def test_production_rehearsal_manifest_rejects_stale_mismatched_and_out_of_scope_evidence(self):
+        candidate = "a" * 40
+        baseline = "d" * 40
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        migration = {"path": MIGRATION, "version": "20990101000000",
+                     "name": "trial", "sha256": sql_hash}
+        valid = rehearsal_manifest(candidate, baseline, sql_hash)
+        validate_production_rehearsal_manifest(
+            valid, candidate_sha=candidate, baseline_sha=baseline,
+            expected_project_ref=PRODUCTION_PROJECT_REF, expected_migrations=[migration])
+
+        cases = [
+            ({**valid, "production_project_ref": "different-project"}, "different project"),
+            ({**valid, "schema_baseline_sha": "e" * 40}, "different project, baseline"),
+            ({**valid, "captured_at_utc": "2020-01-01T00:00:00Z"}, "expired"),
+            ({**valid, "migrations": [{"path": MIGRATION, "sha256": "f" * 64}]}, "exact candidate paths and hashes"),
+            ({**valid, "extra": "schema dump"}, "unexpected fields"),
+            ({**valid, "rehearsal": {**valid["rehearsal"], "existing_objects_removed": 1}}, "out-of-scope objects"),
+            ({**valid, "rehearsal": {k: v for k, v in valid["rehearsal"].items() if k != "security_checks_passed"}}, "incomplete"),
+        ]
+        for evidence, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                validate_production_rehearsal_manifest(
+                    evidence, candidate_sha=candidate, baseline_sha=baseline,
+                    expected_project_ref=PRODUCTION_PROJECT_REF, expected_migrations=[migration])
+
     def test_non_ancestor_baseline_fails_closed(self):
         self.git("checkout", "--orphan", "unrelated")
         self.git("rm", "-rf", ".")
@@ -323,25 +377,32 @@ class ReleaseControllerTests(unittest.TestCase):
 
         verification_sha = candidate
         sql_hash = hashlib.sha256(SQL).hexdigest()
+        rehearsal = rehearsal_manifest(candidate, self.baseline, sql_hash)
         artifact_buffer = io.BytesIO()
         with zipfile.ZipFile(artifact_buffer, "w") as archive:
             archive.writestr("migration-verification.txt",
                              f"Applied candidate SQL: {sql_hash}\n")
+            archive.writestr("production-rehearsal-manifest.json",
+                             json.dumps(rehearsal))
         artifact_bytes = artifact_buffer.getvalue()
         artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
             "independent_verification": True,
             "candidate_sha": candidate,
+            "controller_sha": CONTROLLER_SHA,
+            "baseline_replay_migrations": [],
             "verified_migrations": [{
                 "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": sql_hash,
             }],
+            "production_rehearsal": rehearsal,
             "verification": {
                 "run_id": 77, "head_sha": verification_sha, "run_attempt": 1,
                 "event": "workflow_dispatch", "workflow_id": 88,
                 "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                "repository_id": 100, "actor_id": 200,
-                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "controller_sha": CONTROLLER_SHA,
+                "repository_id": 100, "actor_id": EXPECTED_ACTOR_ID,
+                "artifact_id": 99, "artifact_name": "focused-migrations-77",
                 "artifact_digest": artifact_digest,
             },
         }
@@ -349,19 +410,20 @@ class ReleaseControllerTests(unittest.TestCase):
             "id": 77, "head_sha": verification_sha, "status": "completed",
             "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
             "workflow_id": 88,
-            "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
-            "repository": {"id": 100}, "actor": {"id": 200},
+            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "repository": {"id": 100}, "actor": {"id": EXPECTED_ACTOR_ID},
         }
         artifacts = {"artifacts": [{
             "id": 99, "expired": False, "digest": artifact_digest,
-            "name": "fortune-frenzy-migration-verification-77",
+            "name": "focused-migrations-77",
         }]}
         with patch("release_controller._github_get_json",
                    side_effect=[run, artifacts]), \
              patch("release_controller.urllib.request.build_opener") as build_opener:
             build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
             result = schema_check(self.baseline, candidate, self.root, evidence,
-                                  "read-token", "owner/repo")
+                                  "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                                  EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
         self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
         self.assertEqual(result["candidate_sha"], candidate)
         validate_schema_result(result, self.baseline, candidate, evidence)
@@ -383,9 +445,90 @@ class ReleaseControllerTests(unittest.TestCase):
             self.assertEqual(
                 reverify_manifest_schema(manifest, repo_root=self.root,
                                           github_token="read-token", repo_full_name="owner/repo",
-                                          expected_repository_id=100, expected_actor_id=200),
+                                          expected_production_project_ref=PRODUCTION_PROJECT_REF,
+                                          expected_actor_id=EXPECTED_ACTOR_ID,
+                                          expected_repository_id=EXPECTED_REPOSITORY_ID),
                 result,
             )
+
+    def test_schema_evidence_allows_only_unchanged_baseline_replay_context(self):
+        context_path = "supabase/migrations/20990101000100_context.sql"
+        context_sql = b"create table public.context (id uuid primary key);\n"
+        context_file = self.root / context_path
+        context_file.parent.mkdir(parents=True)
+        context_file.write_bytes(context_sql)
+        self.git("add", context_path)
+        self.git("commit", "-m", "add baseline context migration")
+        baseline = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        candidate_path = "supabase/migrations/20990101000200_trial.sql"
+        candidate_sql = b"create table public.trial (id uuid primary key);\n"
+        candidate_file = self.root / candidate_path
+        candidate_file.write_bytes(candidate_sql)
+        self.git("add", candidate_path)
+        self.git("commit", "-m", "add candidate migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        candidate_hash = hashlib.sha256(candidate_sql).hexdigest()
+        context_hash = hashlib.sha256(context_sql).hexdigest()
+        rehearsal = rehearsal_manifest(candidate, baseline, candidate_hash)
+        rehearsal["migrations"] = [{"path": candidate_path, "sha256": candidate_hash}]
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt",
+                             f"Applied candidate SQL: {context_hash}\nApplied candidate SQL: {candidate_hash}\n")
+            archive.writestr("production-rehearsal-manifest.json", json.dumps(rehearsal))
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+        evidence = {
+            "independent_verification": True, "candidate_sha": candidate,
+            "controller_sha": CONTROLLER_SHA,
+            "verified_migrations": [{
+                "version": "20990101000200", "name": "trial", "path": candidate_path,
+                "source_commit": candidate, "sha256": candidate_hash,
+            }],
+            "baseline_replay_migrations": [{
+                "version": "20990101000100", "name": "context", "path": context_path,
+                "source_commit": candidate, "sha256": context_hash,
+            }],
+            "production_rehearsal": rehearsal,
+            "verification": {
+                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
+                "event": "workflow_dispatch", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "controller_sha": CONTROLLER_SHA,
+                "repository_id": EXPECTED_REPOSITORY_ID,
+                "actor_id": EXPECTED_ACTOR_ID,
+                "artifact_id": 99, "artifact_name": "release-migrations-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run = {
+            "id": 77, "head_sha": candidate, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
+            "workflow_id": 88,
+            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "repository": {"id": EXPECTED_REPOSITORY_ID},
+            "actor": {"id": EXPECTED_ACTOR_ID},
+        }
+        artifacts = {"artifacts": [{
+            "id": 99, "expired": False, "digest": artifact_digest,
+            "name": "release-migrations-77",
+        }]}
+        with patch("release_controller._github_get_json", side_effect=[run, artifacts]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            result = schema_check(
+                baseline, candidate, self.root, evidence, "read-token", "owner/repo",
+                PRODUCTION_PROJECT_REF, EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
+        self.assertEqual([row["path"] for row in result["verified_migrations"]], [candidate_path])
+
+        changed_context = {**evidence, "baseline_replay_migrations": [{
+            **evidence["baseline_replay_migrations"][0], "sha256": "f" * 64,
+        }]}
+        with self.assertRaisesRegex(ValueError, "byte-identical to the trusted baseline"):
+            schema_check(baseline, candidate, self.root, changed_context,
+                         "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                         EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
     def test_promotion_simulation_revalidates_verified_migrations_without_cloud_mutation(self):
         path = self.root / MIGRATION
@@ -395,44 +538,52 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("commit", "-m", "add migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
         sql_hash = hashlib.sha256(SQL).hexdigest()
+        rehearsal = rehearsal_manifest(candidate, self.baseline, sql_hash)
         artifact_buffer = io.BytesIO()
         with zipfile.ZipFile(artifact_buffer, "w") as archive:
             archive.writestr("migration-verification.txt",
                              f"Applied candidate SQL: {sql_hash}\n")
+            archive.writestr("production-rehearsal-manifest.json",
+                             json.dumps(rehearsal))
         artifact_bytes = artifact_buffer.getvalue()
         artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
             "independent_verification": True,
             "candidate_sha": candidate,
+            "controller_sha": "1" * 40,
+            "baseline_replay_migrations": [],
             "verified_migrations": [{
                 "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": sql_hash,
             }],
+            "production_rehearsal": rehearsal,
             "verification": {
                 "run_id": 77, "head_sha": candidate, "run_attempt": 1,
                 "event": "workflow_dispatch", "workflow_id": 88,
                 "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                "repository_id": 100, "actor_id": 200,
-                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "controller_sha": "1" * 40,
+                "repository_id": 100, "actor_id": EXPECTED_ACTOR_ID,
+                "artifact_id": 99, "artifact_name": "focused-migrations-77",
                 "artifact_digest": artifact_digest,
             },
         }
         run_payload = {
             "id": 77, "head_sha": candidate, "status": "completed",
             "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
-            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
-            "repository": {"id": 100}, "actor": {"id": 200},
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "repository": {"id": 100}, "actor": {"id": EXPECTED_ACTOR_ID},
         }
         artifacts_payload = {"artifacts": [{
             "id": 99, "expired": False, "digest": artifact_digest,
-            "name": "fortune-frenzy-migration-verification-77",
+            "name": "focused-migrations-77",
         }]}
         with patch("release_controller._github_get_json",
                    side_effect=[run_payload, artifacts_payload]), \
              patch("release_controller.urllib.request.build_opener") as schema_opener:
             schema_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
             schema = schema_check(self.baseline, candidate, self.root, evidence,
-                                  "read-token", "owner/repo")
+                                  "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                                  EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, "1" * 40)
         controller_sha = "1" * 40
         promotion_sha = "2" * 40
         manifest = {
@@ -513,9 +664,10 @@ class ReleaseControllerTests(unittest.TestCase):
             "GITHUB_SHA": merge_commit, "GITHUB_RUN_ID": "1",
             "GITHUB_STEP_SUMMARY": "", "GH_TOKEN": "read-token",
             "ALLOWED_ACTOR_ID": "279347726", "CONTROLLER_SHA": promotion_sha,
+            "ALLOWED_REPOSITORY_ID": str(EXPECTED_REPOSITORY_ID),
+            "EXPECTED_SUPABASE_PROJECT_ID": PRODUCTION_PROJECT_REF,
             "PREPARATION_CONTROLLER_SHAS_JSON": json.dumps([controller_sha]),
             "SCHEMA_BASELINE_SHA": self.baseline, "CONTROLLER_DIR": ".",
-            "EXPECTED_REPOSITORY_ID": "100", "EXPECTED_ACTOR_ID": "200",
             "CLOUD_PROJECT": "isolated", "CLOUD_PROJECT_NUMBER": "123",
             "CLOUD_REGION": "us-east1", "ARTIFACT_REPOSITORY": "candidates",
             "TRIAL_SERVICE": "clasflo-release-prototype",
@@ -570,30 +722,37 @@ class ReleaseControllerTests(unittest.TestCase):
                 "independent_verification": True,
                 "candidate_sha": "e" * 40,
             })
+        rehearsal = rehearsal_manifest(candidate, self.baseline, hashlib.sha256(SQL).hexdigest())
         evidence = {
             "independent_verification": True, "candidate_sha": candidate,
+            "controller_sha": CONTROLLER_SHA,
+            "baseline_replay_migrations": [],
             "verified_migrations": [{
                 "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": hashlib.sha256(SQL).hexdigest(),
             }],
+            "production_rehearsal": rehearsal,
             "verification": {
                 "run_id": 77, "head_sha": candidate, "run_attempt": 1,
-                "event": "workflow_dispatch", "workflow_id": 88, "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
-                "artifact_name": "fortune-frenzy-migration-verification-77",
+                "event": "workflow_dispatch", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "controller_sha": CONTROLLER_SHA,
+                "repository_id": 100, "actor_id": EXPECTED_ACTOR_ID, "artifact_id": 99,
+                "artifact_name": "focused-migrations-77",
                 "artifact_digest": "sha256:" + "f" * 64,
             },
         }
         failed_run = {
             "id": 77, "head_sha": candidate, "status": "completed",
             "conclusion": "failure", "run_attempt": 1, "event": "workflow_dispatch",
-            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
-            "repository": {"id": 100}, "actor": {"id": 200},
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "repository": {"id": 100}, "actor": {"id": EXPECTED_ACTOR_ID},
         }
         with patch("release_controller._github_get_json", return_value=failed_run):
             with self.assertRaisesRegex(ValueError, "conclusion"):
                 schema_check(self.baseline, candidate, self.root, evidence,
-                             "read-token", "owner/repo")
+                             "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
     def test_schema_evidence_rejects_missing_expired_altered_incomplete_and_mismatched_records(self):
         path = self.root / MIGRATION
@@ -603,43 +762,51 @@ class ReleaseControllerTests(unittest.TestCase):
         self.git("commit", "-m", "add migration")
         candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
         sql_hash = hashlib.sha256(SQL).hexdigest()
+        rehearsal = rehearsal_manifest(candidate, self.baseline, sql_hash)
         artifact_buffer = io.BytesIO()
         with zipfile.ZipFile(artifact_buffer, "w") as archive:
             archive.writestr("migration-verification.txt", f"Applied candidate SQL: {sql_hash}\n")
+            archive.writestr("production-rehearsal-manifest.json", json.dumps(rehearsal))
         artifact_bytes = artifact_buffer.getvalue()
         artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
         evidence = {
             "independent_verification": True, "candidate_sha": candidate,
+            "controller_sha": CONTROLLER_SHA,
+            "baseline_replay_migrations": [],
             "verified_migrations": [{
                 "version": "20990101000000", "name": "trial", "path": MIGRATION,
                 "source_commit": candidate, "sha256": sql_hash,
             }],
+            "production_rehearsal": rehearsal,
             "verification": {
                 "run_id": 77, "head_sha": candidate, "run_attempt": 1,
                 "event": "workflow_dispatch", "workflow_id": 88,
                 "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                "repository_id": 100, "actor_id": 200,
-                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "controller_sha": CONTROLLER_SHA,
+                "repository_id": 100, "actor_id": EXPECTED_ACTOR_ID,
+                "artifact_id": 99, "artifact_name": "focused-migrations-77",
                 "artifact_digest": artifact_digest,
             },
         }
         run = {
             "id": 77, "head_sha": candidate, "status": "completed",
             "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
-            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
-            "repository": {"id": 100}, "actor": {"id": 200},
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "repository": {"id": 100}, "actor": {"id": EXPECTED_ACTOR_ID},
         }
         artifact = {"id": 99, "expired": False, "digest": artifact_digest,
-                    "name": "fortune-frenzy-migration-verification-77"}
+                    "name": "focused-migrations-77"}
 
         with self.assertRaisesRegex(ValueError, "independently verified"):
-            schema_check(self.baseline, candidate, self.root, None, "read-token", "owner/repo")
+            schema_check(self.baseline, candidate, self.root, None, "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         with patch("release_controller._github_get_json",
                    side_effect=[run, {"artifacts": [{**artifact, "expired": True}]}]):
             with self.assertRaisesRegex(ValueError, "missing, expired, or substituted"):
                 schema_check(self.baseline, candidate, self.root, evidence,
-                             "read-token", "owner/repo")
+                             "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         with patch("release_controller._github_get_json",
                    side_effect=[run, {"artifacts": [artifact]}]), \
@@ -647,121 +814,36 @@ class ReleaseControllerTests(unittest.TestCase):
             build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes + b"altered"
             with self.assertRaisesRegex(ValueError, "digest does not match"):
                 schema_check(self.baseline, candidate, self.root, evidence,
-                             "read-token", "owner/repo")
+                             "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         incomplete = {**evidence, "verified_migrations": []}
         with self.assertRaisesRegex(ValueError, "lacks independently verified mapping"):
             schema_check(self.baseline, candidate, self.root, incomplete,
-                         "read-token", "owner/repo")
+                         "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         mismatched_source = {**evidence, "candidate_sha": "e" * 40}
         with self.assertRaisesRegex(ValueError, "differs from the exact selected commit"):
             schema_check(self.baseline, candidate, self.root, mismatched_source,
-                         "read-token", "owner/repo")
+                         "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         altered_hash = {**evidence, "verified_migrations": [{
             **evidence["verified_migrations"][0], "sha256": "f" * 64,
         }]}
         with self.assertRaisesRegex(ValueError, "hash differs"):
             schema_check(self.baseline, candidate, self.root, altered_hash,
-                         "read-token", "owner/repo")
+                         "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
         stale_run = {**evidence, "verification": {
             **evidence["verification"], "head_sha": "e" * 40,
         }}
         with self.assertRaisesRegex(ValueError, "verification run is not tied"):
             schema_check(self.baseline, candidate, self.root, stale_run,
-                         "read-token", "owner/repo")
-
-    def test_automatic_schema_evidence_ingestion_binds_exact_trusted_run_and_artifacts(self):
-        path = self.root / MIGRATION
-        path.parent.mkdir(parents=True)
-        path.write_bytes(SQL)
-        self.git("add", MIGRATION)
-        self.git("commit", "-m", "add migration")
-        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        sql_hash = hashlib.sha256(SQL).hexdigest()
-
-        def zip_bytes(name, content):
-            buffer = io.BytesIO()
-            with zipfile.ZipFile(buffer, "w") as archive:
-                archive.writestr(name, content)
-            return buffer.getvalue()
-
-        migration_archive = zip_bytes("migration-verification.txt",
-                                      f"Applied candidate SQL: {sql_hash}\n")
-        migration_digest = "sha256:" + hashlib.sha256(migration_archive).hexdigest()
-        evidence = {
-            "independent_verification": True,
-            "candidate_sha": candidate,
-            "verified_migrations": [{
-                "version": "20990101000000", "name": "trial", "path": MIGRATION,
-                "source_commit": candidate, "sha256": sql_hash,
-            }],
-            "verification": {
-                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
-                "event": "workflow_dispatch", "workflow_id": 88,
-                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
-                "artifact_name": "fortune-frenzy-migration-verification-77",
-                "artifact_digest": migration_digest,
-            },
-        }
-        manifest_archive = zip_bytes("fortune-frenzy-evidence.json", json.dumps(evidence))
-        manifest_digest = "sha256:" + hashlib.sha256(manifest_archive).hexdigest()
-        workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                    "state": "active"}
-        trusted_run = {
-            "id": 77, "run_number": 4, "head_sha": candidate, "status": "completed",
-            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
-            "workflow_id": 88,
-            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-            "head_branch": "main", "repository": {"id": 100}, "actor": {"id": 200},
-        }
-        manifest_artifact = {
-            "id": 101, "name": "fortune-frenzy-schema-evidence-77",
-            "expired": False, "digest": manifest_digest,
-        }
-        migration_artifact = {
-            "id": 99, "name": "fortune-frenzy-migration-verification-77",
-            "expired": False, "digest": migration_digest,
-        }
-        with patch("release_controller._github_get_json", side_effect=[
-                workflow, {"workflow_runs": [trusted_run]},
-                {"artifacts": [manifest_artifact]}, trusted_run,
-                {"artifacts": [migration_artifact]}]), \
-             patch("release_controller._github_get_bytes",
-                   side_effect=[manifest_archive, migration_archive]):
-            result = schema_check(
-                self.baseline, candidate, self.root, github_token="read-token",
-                repo_full_name="owner/repo", expected_repository_id="100",
-                expected_actor_id="200")
-        self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
-
-    def test_automatic_schema_evidence_rejects_untrusted_actor_and_wrong_artifact_name(self):
-        candidate = "a" * 40
-        workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-                    "state": "active"}
-        untrusted_run = {
-            "id": 77, "head_sha": candidate, "status": "completed", "conclusion": "success",
-            "run_attempt": 1, "event": "workflow_dispatch", "workflow_id": 88,
-            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
-            "head_branch": "main", "repository": {"id": 100}, "actor": {"id": 201},
-        }
-        with patch("release_controller._github_get_json", side_effect=[
-                workflow, {"workflow_runs": [untrusted_run]}]):
-            with self.assertRaisesRegex(ValueError, "no successful trusted migration verification"):
-                discover_schema_evidence(candidate, "read-token", "owner/repo",
-                                         expected_repository_id="100", expected_actor_id="200")
-
-        trusted_run = {**untrusted_run, "actor": {"id": 200}}
-        with patch("release_controller._github_get_json", side_effect=[
-                workflow, {"workflow_runs": [trusted_run]},
-                {"artifacts": [{"id": 101, "name": "substituted-artifact",
-                                "expired": False, "digest": "sha256:" + "a" * 64}]}]):
-            with self.assertRaisesRegex(ValueError, "no unique, retained schema evidence artifact"):
-                discover_schema_evidence(candidate, "read-token", "owner/repo",
-                                         expected_repository_id="100", expected_actor_id="200")
+                         "read-token", "owner/repo", PRODUCTION_PROJECT_REF,
+                             EXPECTED_ACTOR_ID, EXPECTED_REPOSITORY_ID, CONTROLLER_SHA)
 
     def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
         build = {
@@ -1044,3 +1126,4 @@ class ReleaseControllerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
