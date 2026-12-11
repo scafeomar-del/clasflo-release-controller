@@ -1456,6 +1456,15 @@ class ReleaseControllerTests(unittest.TestCase):
         ):
             self.assertIn(required, workflow)
 
+    def test_cloud_run_health_token_is_federated_for_the_described_audience(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")
+        self.assertIn("id_token_audience: ${{ steps.candidate-service.outputs.url }}", workflow)
+        self.assertIn("token_format: id_token", workflow)
+        self.assertIn("id_token_include_email: true", workflow)
+        self.assertIn("CANDIDATE_HEALTH_ID_TOKEN: ${{ steps.probe-token.outputs.id_token }}", workflow)
+        self.assertIn("CANDIDATE_HEALTH_TOKEN_AUDIENCE: ${{ steps.candidate-service.outputs.url }}", workflow)
+        self.assertNotIn("gcloud auth print-identity-token", workflow)
+
     def test_promotion_verification_step_receives_expected_owner_id(self):
         workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")
         step_name = "      - name: Verify approval and promote the exact digest\n"
