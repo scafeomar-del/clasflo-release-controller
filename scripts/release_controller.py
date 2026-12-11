@@ -26,6 +26,7 @@ MAX_EVIDENCE_ARCHIVE_BYTES = 20 * 1024 * 1024
 RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/prepare-release-candidate.yml",
     ".github/workflows/promote-release-candidate.yml",
+    ".github/workflows/prepare-production-release-candidate.yml",
 }
 
 HIGH_PREFIXES = ("supabase/", ".github/workflows/", "infra/", "terraform/")
@@ -1353,7 +1354,10 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
     for path in workflow_paths:
         original = run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
         current = run_git(repo_root, "show", f"{main_first_parent_sha}:{path}").stdout.decode()
-        if path.endswith("prepare-release-candidate.yml"):
+        if path in {
+            ".github/workflows/prepare-release-candidate.yml",
+            ".github/workflows/prepare-production-release-candidate.yml",
+        }:
             resume_block = (
                 "      reuse_build_id:\n"
                 "        description: Reuse a previously successful verified Cloud Build\n"
