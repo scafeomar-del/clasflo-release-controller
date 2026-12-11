@@ -12,7 +12,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from release_controller import (reverify_manifest_schema, validate_candidate_manifest,
-                               verify_artifact_provenance, verify_build_record,
+                               slsa_verifier_compatible_payload, verify_build_record,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
                                reject_duplicate_candidate, select_build_record,
@@ -66,7 +66,7 @@ def main():
     try:
         verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
                                    commit_sha=commit, source_sha=first_parent)
-        verify_freshness(source_sha, first_parent, repo_root=".")
+        verify_freshness(source_sha, first_parent, repo_root=".", approved_controller_sha=controller_sha)
     except ValueError as exc:
         raise SystemExit(str(exc))
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
@@ -117,14 +117,14 @@ def main():
         image = f"{image_uri}@{digest}"
         provenance = json.loads(run(["gcloud", "artifacts", "docker", "images", "describe",
                                      image, "--project", project, "--show-provenance", "--format=json"]))
-        verify_artifact_provenance(provenance, image_uri=image_uri, digest=digest,
-                                   build_id=build_id, project_id=project,
-                                   project_number=project_number, region=region,
-                                   source_sha=source_sha, source_archive_sha256=archive_hash,
-                                   source_uri=source_uri,
-                                   resolved_source_uri=resolved_source_uri)
+        cli_provenance = slsa_verifier_compatible_payload(
+            provenance, image_uri=image_uri, digest=digest, build_id=build_id,
+            project_id=project, project_number=project_number, region=region,
+            source_sha=source_sha, source_archive_sha256=archive_hash,
+            source_uri=source_uri, resolved_source_uri=resolved_source_uri,
+        )
         provenance_path = tmp / "provenance.json"
-        provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
+        provenance_path.write_text(json.dumps(cli_provenance), encoding="utf-8")
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         run(["go", "install", "github.com/slsa-framework/slsa-verifier/v2/cli/slsa-verifier@v2.7.1"],

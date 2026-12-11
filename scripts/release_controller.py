@@ -2,6 +2,7 @@
 """Small, fail-closed helpers shared by the reusable release workflows."""
 
 import base64
+import binascii
 import hashlib
 import io
 import json
@@ -22,6 +23,10 @@ MIGRATION_EVIDENCE_WORKFLOW = ".github/workflows/fortune-frenzy-migration-verifi
 MIGRATION_EVIDENCE_ARTIFACT_PREFIX = "fortune-frenzy-schema-evidence-"
 MIGRATION_REPORT_ARTIFACT_PREFIX = "fortune-frenzy-migration-verification-"
 MAX_EVIDENCE_ARCHIVE_BYTES = 20 * 1024 * 1024
+RELEASE_WORKFLOW_PIN_FILES = {
+    ".github/workflows/prepare-release-candidate.yml",
+    ".github/workflows/promote-release-candidate.yml",
+}
 
 HIGH_PREFIXES = ("supabase/", ".github/workflows/", "infra/", "terraform/")
 HIGH_NAMES = {
@@ -672,7 +677,7 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
 
 def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
                                source_sha, source_archive_sha256, source_uri,
-                               resolved_source_uri=None):
+                               resolved_source_uri=None, required_versions=None):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -681,28 +686,80 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
     build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/{project_number}/"
                  f"locations/{region}/builds/{build_id}")
     provenance = payload.get("provenance_summary", {}).get("provenance", [])
+    if not isinstance(provenance, list) or not provenance:
+        raise ValueError("Artifact Registry returned no signed Cloud Build provenance")
+    valid_records = []
     for record in provenance:
-        statement = (record.get("build", {}).get("inTotoSlsaProvenanceV1") or
-                     record.get("build", {}).get("intotoStatement") or {})
-        predicate = statement.get("predicate", {})
-        invocation = predicate.get("buildDefinition", {}).get("buildInvocationID")
-        invocation = invocation or predicate.get("runDetails", {}).get("metadata", {}).get("invocationId")
-        invocation = invocation or predicate.get("buildDefinition", {}).get("externalParameters", {}).get("buildInvocationID")
-        invocation = invocation or statement.get("slsaProvenance", {}).get("metadata", {}).get("buildInvocationId")
+        if not isinstance(record, dict):
+            raise ValueError("Cloud Build provenance record has an unexpected structure")
+        build = record.get("build")
+        if not isinstance(build, dict):
+            raise ValueError("Cloud Build provenance record is missing its build statement")
+        v1 = build.get("inTotoSlsaProvenanceV1")
+        legacy = build.get("intotoStatement")
+        if (v1 is None) == (legacy is None):
+            raise ValueError("Cloud Build provenance must contain exactly one supported statement")
+        statement = v1 if v1 is not None else legacy
+        if not isinstance(statement, dict):
+            raise ValueError("Cloud Build provenance statement is malformed")
+        if v1 is not None:
+            predicate = statement.get("predicate")
+            if (statement.get("predicateType") != "https://slsa.dev/provenance/v1"
+                    or not isinstance(predicate, dict)
+                    or set(predicate) != {"buildDefinition", "runDetails"}):
+                raise ValueError("SLSA v1 provenance has an unexpected predicate structure")
+            definition = predicate.get("buildDefinition")
+            run_details = predicate.get("runDetails")
+            if (not isinstance(definition, dict)
+                    or set(definition) - {"buildType", "externalParameters", "internalParameters", "resolvedDependencies"}
+                    or not isinstance(run_details, dict)
+                    or set(run_details) - {"builder", "metadata", "byproducts"}):
+                raise ValueError("SLSA v1 build definition or run details are malformed")
+            if definition.get("buildType") != "https://cloud.google.com/build/gcb-buildtypes/google-worker/v1":
+                raise ValueError("SLSA v1 provenance has an unexpected Cloud Build type")
+            builder = run_details.get("builder")
+            metadata = run_details.get("metadata")
+            if (not isinstance(builder, dict)
+                    or builder.get("id") != "https://cloudbuild.googleapis.com/GoogleHostedWorker"
+                    or not isinstance(metadata, dict)):
+                raise ValueError("SLSA v1 provenance has an untrusted builder identity")
+            invocation = metadata.get("invocationId")
+            substitutions = _cloud_build_v1_substitutions(definition.get("externalParameters"))
+            dependencies = definition.get("resolvedDependencies", [])
+            if not isinstance(dependencies, list):
+                raise ValueError("SLSA v1 resolved dependencies are malformed")
+        else:
+            if statement.get("predicateType") != "https://slsa.dev/provenance/v0.1":
+                raise ValueError("legacy Cloud Build provenance has an unexpected predicate type")
+            slsa = statement.get("slsaProvenance")
+            if not isinstance(slsa, dict):
+                raise ValueError("legacy Cloud Build provenance is malformed")
+            builder = slsa.get("builder")
+            if not isinstance(builder, dict) or builder.get("id") != "https://cloudbuild.googleapis.com/GoogleHostedWorker@v0.3":
+                raise ValueError("legacy Cloud Build provenance has an untrusted builder identity")
+            invocation = slsa.get("metadata", {}).get("buildInvocationId")
+            recipe = slsa.get("recipe", {})
+            arguments = recipe.get("arguments", {})
+            substitutions = arguments.get("substitutions", {}) if isinstance(arguments, dict) else None
+            if not isinstance(substitutions, dict):
+                raise ValueError("legacy Cloud Build provenance arguments are malformed")
+            dependencies = slsa.get("materials", [])
+            if not isinstance(dependencies, list):
+                raise ValueError("legacy Cloud Build provenance materials are malformed")
         subject = statement.get("subject", [])
+        if not isinstance(subject, list):
+            raise ValueError("Cloud Build provenance subject is malformed")
         subject_matches = any(row.get("digest", {}).get("sha256") == digest.removeprefix("sha256:")
-                              for row in subject)
+                              for row in subject if isinstance(row, dict))
         envelope = record.get("envelope", {})
-        signed_build = (statement.get("slsaProvenance", {}).get("recipe", {}).get("arguments") or
-                        predicate.get("buildDefinition", {}).get("externalParameters") or {})
-        substitutions = signed_build.get("substitutions", {})
-        dependencies = (predicate.get("buildDefinition", {}).get("resolvedDependencies") or
-                        statement.get("slsaProvenance", {}).get("materials", []))
+        if (not isinstance(envelope, dict) or not envelope.get("payload")
+                or not isinstance(envelope.get("signatures"), list) or not envelope["signatures"]):
+            raise ValueError("Cloud Build provenance has no signed envelope")
         source_uris = {source_uri}
         if resolved_source_uri:
             source_uris.add(resolved_source_uri)
         source_material_matches = any(
-            any(item.get("uri") == uri or item.get("uri", "").startswith(uri + "#")
+            isinstance(item, dict) and any(item.get("uri") == uri or item.get("uri", "").startswith(uri + "#")
                 for uri in source_uris)
             and item.get("digest", {}).get("sha256") == source_archive_sha256
             for item in dependencies
@@ -710,13 +767,143 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         source_matches = (substitutions.get("_SOURCE_SHA") == source_sha and
                           substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
                           source_material_matches)
-        resource_name = signed_build.get("name", "")
+        resource_name = (arguments.get("name", "") if v1 is None else substitutions.get("name", ""))
         invocation_matches = (invocation == build_uri or
                               (invocation == build_id and resource_name ==
                                f"projects/{project_number}/locations/{region}/builds/{build_id}"))
-        if (invocation_matches and subject_matches and source_matches and
-                envelope.get("payload") and envelope.get("signatures")):
-            return record
+        if invocation_matches and subject_matches and source_matches:
+            valid_records.append(("v1" if v1 is not None else "v0.1", record))
+    versions = [version for version, _ in valid_records]
+    if not valid_records:
+        raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
+    if len(versions) != len(set(versions)):
+        raise ValueError("Cloud Build provenance has no unique matching signed statement")
+    if required_versions is not None and set(versions) != set(required_versions):
+        raise ValueError("Cloud Build provenance records did not independently match the expected build")
+    return next((record for version, record in valid_records if version == "v1"),
+                valid_records[0][1])
+
+
+def _cloud_build_v1_substitutions(external_parameters):
+    """Read Cloud Build v1 substitutions from either documented config form."""
+    if not isinstance(external_parameters, dict):
+        raise ValueError("SLSA v1 external parameters are missing")
+    allowed = {"buildConfig", "buildConfigSource", "substitutions", "gcsPath", "sourceToBuild",
+               "requestedVerifyOption", "serviceAccount", "projectId"}
+    if set(external_parameters) - allowed:
+        raise ValueError("SLSA v1 external parameters contain unexpected fields")
+    inline_present = "buildConfig" in external_parameters
+    source_present = "buildConfigSource" in external_parameters
+    if inline_present == source_present:
+        raise ValueError("SLSA v1 must contain exactly one of buildConfig or buildConfigSource")
+    external_substitutions = external_parameters.get("substitutions", {})
+    if (not isinstance(external_substitutions, dict)
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   for key, value in external_substitutions.items())):
+        raise ValueError("SLSA v1 external substitutions are malformed")
+    if "gcsPath" in external_parameters:
+        gcs_path = external_parameters["gcsPath"]
+        if (not isinstance(gcs_path, dict)
+                or set(gcs_path) - {"bucket", "object", "generation"}
+                or not isinstance(gcs_path.get("bucket"), str) or not gcs_path["bucket"]
+                or not isinstance(gcs_path.get("object"), str) or not gcs_path["object"]
+                or type(gcs_path.get("generation")) is not int or gcs_path["generation"] < 1):
+            raise ValueError("SLSA v1 gcsPath is malformed")
+    if "sourceToBuild" in external_parameters:
+        source_to_build = external_parameters["sourceToBuild"]
+        if (not isinstance(source_to_build, dict)
+                or set(source_to_build) - {"repository", "ref", "dir"}
+                or not isinstance(source_to_build.get("repository"), str)
+                or urllib.parse.urlsplit(source_to_build["repository"]).scheme != "https"
+                or not urllib.parse.urlsplit(source_to_build["repository"]).hostname
+                or not isinstance(source_to_build.get("ref"), str) or not source_to_build["ref"]
+                or ("dir" in source_to_build and not isinstance(source_to_build["dir"], str))):
+            raise ValueError("SLSA v1 sourceToBuild is malformed")
+    config_substitutions = {}
+    if inline_present:
+        encoded = external_parameters.get("buildConfig")
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("SLSA v1 inline buildConfig is missing")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            config = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError("SLSA v1 inline buildConfig is malformed") from exc
+        allowed_config = {"steps", "options", "substitutions", "sourceProvenance", "images", "artifacts",
+                          "availableSecrets", "logsBucket", "serviceAccount", "timeout", "queueTtl",
+                          "tags", "secrets", "approvals", "results", "description"}
+        if (not isinstance(config, dict) or set(config) - allowed_config
+                or not isinstance(config.get("steps"), list) or not config["steps"]):
+            raise ValueError("SLSA v1 inline buildConfig has an unexpected structure")
+        config_substitutions = config.get("substitutions")
+        if (not isinstance(config_substitutions, dict)
+                or any(not isinstance(key, str) or not isinstance(value, str)
+                       for key, value in config_substitutions.items())):
+            raise ValueError("SLSA v1 inline buildConfig substitutions are malformed")
+    else:
+        source = external_parameters.get("buildConfigSource")
+        if not isinstance(source, dict) or set(source) - {"repository", "ref", "path", "pathAutoDetect"}:
+            raise ValueError("SLSA v1 buildConfigSource is malformed")
+        repository = source.get("repository")
+        parsed_repository = urllib.parse.urlsplit(repository) if isinstance(repository, str) else None
+        ref = source.get("ref")
+        path = source.get("path")
+        path_auto = source.get("pathAutoDetect", False)
+        if (parsed_repository is None or parsed_repository.scheme != "https"
+                or not parsed_repository.hostname or parsed_repository.username or parsed_repository.password
+                or not isinstance(ref, str) or not ref
+                or (bool(path) == bool(path_auto))
+                or (path and not isinstance(path, str)) or type(path_auto) is not bool):
+            raise ValueError("SLSA v1 buildConfigSource is missing its repository, ref, or path")
+        if path and (path.startswith("/") or ".." in path.split("/")):
+            raise ValueError("SLSA v1 buildConfigSource path is unsafe")
+    merged = dict(config_substitutions)
+    for key, value in external_substitutions.items():
+        if key in merged and merged[key] != value:
+            raise ValueError("SLSA v1 external and build config substitutions do not match")
+        merged[key] = value
+    return merged
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def slsa_verifier_compatible_payload(payload, *, image_uri, digest, build_id, project_id, project_number,
+                                     region, source_sha, source_archive_sha256, source_uri,
+                                     resolved_source_uri=None):
+    """Return the legacy signed statement accepted by the pinned CLI after full provenance validation.
+
+    The pinned SLSA CLI rejects Cloud Build's documented SLSA v1 inline buildConfig form.
+    This validates the complete v1+v0.1 pair first, then lets the CLI verify the same build's
+    signed v0.1 envelope. The v1 record remains bound to the exact source and digest above.
+    """
+    verify_artifact_provenance(
+        payload, image_uri=image_uri, digest=digest, build_id=build_id, project_id=project_id,
+        project_number=project_number, region=region, source_sha=source_sha,
+        source_archive_sha256=source_archive_sha256, source_uri=source_uri,
+        resolved_source_uri=resolved_source_uri, required_versions={"v1", "v0.1"},
+    )
+    records = payload["provenance_summary"]["provenance"]
+    v1 = [row for row in records if "inTotoSlsaProvenanceV1" in row.get("build", {})]
+    legacy = [row for row in records if "intotoStatement" in row.get("build", {})]
+    if len(v1) != 1 or len(legacy) != 1 or len(records) != 2:
+        raise ValueError("pinned SLSA verifier requires one matching v1 and one legacy Cloud Build statement")
+    compatible = dict(payload)
+    compatible["provenance_summary"] = dict(payload["provenance_summary"])
+    compatible["provenance_summary"]["provenance"] = legacy
+    verify_artifact_provenance(
+        compatible, image_uri=image_uri, digest=digest, build_id=build_id, project_id=project_id,
+        project_number=project_number, region=region, source_sha=source_sha,
+        source_archive_sha256=source_archive_sha256, source_uri=source_uri,
+        resolved_source_uri=resolved_source_uri, required_versions={"v0.1"},
+    )
+    return compatible
     raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
 
 
@@ -730,6 +917,45 @@ def select_build_record(builds, *, source_sha, source_archive_sha256,
     if len(matches) != 1:
         raise ValueError("Cloud Build list did not return exactly one matching submitted build")
     return matches[0]
+
+
+def select_reusable_build(build, *, build_id, image_uri, source_sha, source_bucket):
+    """Validate an already successful immutable build for metadata-only preparation."""
+    if (not isinstance(build, dict) or build.get("id") != build_id
+            or build.get("status") != "SUCCESS"
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", build_id or "")):
+        raise ValueError("requested reusable Cloud Build is missing, unsuccessful, or mismatched")
+    substitutions = build.get("substitutions")
+    if not isinstance(substitutions, dict) or substitutions.get("_SOURCE_SHA") != source_sha:
+        raise ValueError("reusable Cloud Build is not tied to the exact source commit")
+    archive_hash = substitutions.get("_SOURCE_ARCHIVE_SHA256", "")
+    tag = substitutions.get("_IMAGE_TAG", "")
+    if (not re.fullmatch(r"[0-9a-f]{64}", archive_hash)
+            or not re.fullmatch(rf"candidate-{source_sha[:12]}-[0-9]+-[0-9]+", tag)):
+        raise ValueError("reusable Cloud Build has an invalid source archive or image tag")
+    download_steps = [step for step in build.get("steps", [])
+                      if isinstance(step, dict)
+                      and step.get("name") == "gcr.io/cloud-builders/gsutil"
+                      and step.get("args", [None, None])[-1:] == ["/workspace/source.tar.gz"]]
+    if (len(download_steps) != 1 or len(download_steps[0].get("args", [])) != 3
+            or download_steps[0]["args"][0] != "cp"):
+        raise ValueError("reusable Cloud Build has no unique verified source archive input")
+    source_uri = download_steps[0]["args"][1]
+    expected_uri = f"gs://{source_bucket}/release-candidates/{source_sha}/{tag}.tar.gz"
+    if source_uri != expected_uri:
+        raise ValueError("reusable Cloud Build source archive is outside the exact candidate path")
+    image_row = next((row for row in build.get("results", {}).get("images", [])
+                      if isinstance(row, dict) and row.get("name") == f"{image_uri}:{tag}"), None)
+    digest = image_row.get("digest") if isinstance(image_row, dict) else None
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        raise ValueError("reusable Cloud Build has no immutable image digest")
+    resolved_source_uri = verify_build_record(
+        build, build_id=build_id, image_uri=image_uri, digest=digest,
+        source_sha=source_sha, source_archive_sha256=archive_hash,
+        source_uri=source_uri)
+    return {"build_id": build_id, "source_uri": source_uri,
+            "source_archive_sha256": archive_hash, "image_tag": tag,
+            "image_digest": digest, "resolved_source_uri": resolved_source_uri}
 
 
 def validate_candidate_manifest(manifest):
@@ -859,17 +1085,69 @@ def check_emergency_stop(value):
         raise ValueError("emergency stop is active; promotion is disabled")
 
 
-def verify_freshness(source_sha, main_first_parent_sha, repo_root=None):
+def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None):
     if source_sha == main_first_parent_sha:
         return
     if repo_root is None or not SHA_RE.fullmatch(source_sha or "") or not SHA_RE.fullmatch(main_first_parent_sha or ""):
         raise ValueError("candidate is stale: main advanced after the exact source commit was selected")
     run_git(repo_root, "merge-base", "--is-ancestor", source_sha, main_first_parent_sha)
     changed = run_git(repo_root, "diff", "--name-only", source_sha, main_first_parent_sha).stdout.decode().splitlines()
-    if any(not (path.startswith(".release/candidates/") and path.endswith(".json"))
-           for path in changed):
+    metadata_paths = [path for path in changed
+                      if path.startswith(".release/candidates/") and path.endswith(".json")]
+    workflow_paths = [path for path in changed if path in RELEASE_WORKFLOW_PIN_FILES]
+    if len(metadata_paths) == len(changed):
+        return
+    if (not changed or approved_controller_sha is None
+            or not SHA_RE.fullmatch(approved_controller_sha)
+            or len(metadata_paths) + len(workflow_paths) != len(changed)):
         raise ValueError("candidate is stale: application or release-control files changed after source selection")
+    if not workflow_paths:
+        return
 
+    # The sole workflow exception is the reviewed controller pin plus the exact,
+    # metadata-only resume input. Normalize those values, then require every
+    # remaining byte in the caller workflows to be identical to the candidate.
+    for path in workflow_paths:
+        original = run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
+        current = run_git(repo_root, "show", f"{main_first_parent_sha}:{path}").stdout.decode()
+        if path.endswith("prepare-release-candidate.yml"):
+            resume_block = (
+                "      reuse_build_id:\n"
+                "        description: Reuse a previously successful verified Cloud Build\n"
+                "        required: false\n"
+                "        type: string\n")
+            resume_forward = "      reuse_build_id: ${{ inputs.reuse_build_id }}\n"
+            if original.count("reuse_build_id:") or current.count(resume_block) != 1 or current.count(resume_forward) != 1:
+                raise ValueError("candidate is stale: resume configuration differs from the reviewed input")
+            current = current.replace(resume_block, "").replace(resume_forward, "")
+        def normalize_pins(content, *, enforce_approved):
+            normalized = []
+            pin_count = 0
+            for line in content.splitlines(keepends=True):
+                patterns = (
+                    r"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/(?:prepare|promote)\.yml@)([0-9a-f]{40})(\s*)$",
+                    r"^(\s*(?:controller_sha|promotion_controller_sha): )([0-9a-f]{40})(\s*)$",
+                    r"^(\s*preparation_controller_shas_json: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
+                )
+                for pattern in patterns:
+                    match = re.match(pattern, line.rstrip("\n"))
+                    if match:
+                        sha = match.group(2)
+                        if enforce_approved and sha != approved_controller_sha:
+                            raise ValueError("candidate is stale: controller pin does not match approved SHA")
+                        newline = "\n" if line.endswith("\n") else ""
+                        line = match.group(1) + "PIN" + "".join(match.groups()[2:]) + newline
+                        pin_count += 1
+                        break
+                normalized.append(line)
+            return "".join(normalized), pin_count
+
+        normalized_original, original_pin_count = normalize_pins(original, enforce_approved=False)
+        normalized_current, current_pin_count = normalize_pins(current, enforce_approved=True)
+        if not original_pin_count or current_pin_count != original_pin_count:
+            raise ValueError("candidate is stale: controller pin set changed unexpectedly")
+        if normalized_current != normalized_original:
+            raise ValueError("candidate is stale: workflow changes exceed the approved pin and resume configuration")
 
 def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, image):
     if existing_branch:
