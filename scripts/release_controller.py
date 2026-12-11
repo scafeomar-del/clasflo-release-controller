@@ -1377,11 +1377,13 @@ def find_resumable_candidate_url(revisions, service_data, image, tag="approved-c
     metadata = matches[0].get("metadata", {})
     revision_name = metadata.get("name") if isinstance(metadata, dict) else None
     status = matches[0].get("status", {})
-    revision_url = status.get("url") if isinstance(status, dict) else None
+    conditions = status.get("conditions", []) if isinstance(status, dict) else []
+    ready = [condition for condition in conditions
+             if isinstance(condition, dict) and condition.get("type") == "Ready"]
     if not isinstance(revision_name, str) or not revision_name:
         raise ValueError("existing candidate revision has no exact revision identity")
-    if not isinstance(revision_url, str) or not revision_url.startswith("https://"):
-        raise ValueError("existing candidate revision has no secure health URL")
+    if len(ready) != 1 or ready[0].get("status") != "True":
+        raise ValueError("existing candidate revision is not ready")
     traffic = service_data.get("status", {}).get("traffic", [])
     if not isinstance(traffic, list):
         raise ValueError("Cloud Run candidate traffic state is invalid")

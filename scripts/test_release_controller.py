@@ -377,7 +377,7 @@ class ReleaseControllerTests(unittest.TestCase):
         revision = {
             "metadata": {"name": "clasflo-release-prototype-00002-qix"},
             "spec": {"containers": [{"image": image}]},
-            "status": {"url": "https://revision.example"},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
         }
         service = {"status": {"traffic": [{
             "tag": "approved-candidate", "revisionName": "clasflo-release-prototype-00002-qix",
