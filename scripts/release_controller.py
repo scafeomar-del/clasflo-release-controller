@@ -27,6 +27,7 @@ RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/prepare-release-candidate.yml",
     ".github/workflows/promote-release-candidate.yml",
     ".github/workflows/prepare-production-release-candidate.yml",
+    ".github/workflows/clasflo-cloud-run-release.yml",
 }
 
 HIGH_PREFIXES = ("supabase/", ".github/workflows/", "infra/", "terraform/")
@@ -1376,6 +1377,12 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                     r"^(\s*(?:controller_sha|promotion_controller_sha): )([0-9a-f]{40})(\s*)$",
                     r"^(\s*preparation_controller_shas_json: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
                 )
+                if path == ".github/workflows/clasflo-cloud-run-release.yml":
+                    patterns += (
+                        r"^(\s*ref: )([0-9a-f]{40})(\s*)$",
+                        r"^(\s*CONTROLLER_SHA: )([0-9a-f]{40})(\s*)$",
+                        r"^(\s*PREPARATION_CONTROLLER_SHAS_JSON: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
+                    )
                 for pattern in patterns:
                     match = re.match(pattern, line.rstrip("\n"))
                     if match:
