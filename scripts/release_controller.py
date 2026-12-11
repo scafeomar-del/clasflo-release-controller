@@ -1355,6 +1355,26 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
     for path in workflow_paths:
         original = run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
         current = run_git(repo_root, "show", f"{main_first_parent_sha}:{path}").stdout.decode()
+        if path == ".github/workflows/clasflo-cloud-run-release.yml":
+            checkout_pattern = re.compile(
+                r"(^[ \t]*repository: scafeomar-del/clasflo-release-controller[ \t]*\n"
+                r"[ \t]*ref: )([0-9a-f]{40})([ \t]*$)", re.MULTILINE)
+
+            def normalize_controller_checkout(content, *, enforce_approved):
+                matches = list(checkout_pattern.finditer(content))
+                normalized = content
+                for match in reversed(matches):
+                    if enforce_approved and match.group(2) != approved_controller_sha:
+                        raise ValueError("candidate is stale: controller pin does not match approved SHA")
+                    normalized = (normalized[:match.start(2)] + "PIN" + normalized[match.end(2):])
+                return normalized, len(matches)
+
+            original, original_checkout_count = normalize_controller_checkout(
+                original, enforce_approved=False)
+            current, current_checkout_count = normalize_controller_checkout(
+                current, enforce_approved=True)
+            if original_checkout_count != 1 or current_checkout_count != original_checkout_count:
+                raise ValueError("candidate is stale: production controller checkout pin changed unexpectedly")
         if path in {
             ".github/workflows/prepare-release-candidate.yml",
             ".github/workflows/prepare-production-release-candidate.yml",
@@ -1379,7 +1399,6 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                 )
                 if path == ".github/workflows/clasflo-cloud-run-release.yml":
                     patterns += (
-                        r"^(\s*ref: )([0-9a-f]{40})(\s*)$",
                         r"^(\s*CONTROLLER_SHA: )([0-9a-f]{40})(\s*)$",
                         r"^(\s*PREPARATION_CONTROLLER_SHAS_JSON: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
                     )
