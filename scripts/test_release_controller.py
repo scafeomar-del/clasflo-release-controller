@@ -161,16 +161,21 @@ class ReleaseControllerTests(unittest.TestCase):
             workflow = root / ".github/workflows/promote-release-candidate.yml"
             workflow.parent.mkdir(parents=True)
             prepare_path = root / ".github/workflows/prepare-release-candidate.yml"
-            prepare_sha = "d" * 40
-            controller_sha = "e" * 40
+            source_pin = "c" * 40
+            controller_sha = "d" * 40
             prepare_path.write_text(
-                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prepare_sha}\n"
-                f"      controller_sha: {prepare_sha}\n"
-                f"      promotion_controller_sha: {controller_sha}\n",
+                "name: Prepare\non:\n  workflow_dispatch:\n    inputs:\n"
+                "      source_sha:\n        description: Exact main commit to prepare\n"
+                "        required: true\n        type: string\n"
+                "jobs:\n  prepare:\n    with:\n      source_sha: ${{ inputs.source_sha }}\n"
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{source_pin}\n"
+                f"      controller_sha: {source_pin}\n"
+                f"      promotion_controller_sha: {source_pin}\n",
                 encoding="utf-8")
             workflow.write_text(
-                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{controller_sha}\n"
-                f"      controller_sha: {controller_sha}\n"
+                f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{source_pin}\n"
+                f"      controller_sha: {source_pin}\n"
+                f"      preparation_controller_shas_json: '[\"{source_pin}\"]'\n"
                 "      cloud_project_number: configured\n",
                 encoding="utf-8")
             git("add", ".")
@@ -178,6 +183,24 @@ class ReleaseControllerTests(unittest.TestCase):
             source_sha = git("rev-parse", "HEAD").stdout.strip()
             git("remote", "add", "origin", str(bare))
             git("push", "-u", "origin", "HEAD:main")
+            # Only the reviewed controller pins and exact build-resume input may
+            # advance main after an immutable application artifact was prepared.
+            prepare_path.write_text(
+                prepare_path.read_text(encoding="utf-8").replace(source_pin, controller_sha)
+                .replace("        type: string\n", "        type: string\n"
+                         "      reuse_build_id:\n"
+                         "        description: Reuse a previously successful verified Cloud Build\n"
+                         "        required: false\n        type: string\n")
+                .replace("      source_sha: ${{ inputs.source_sha }}\n",
+                         "      source_sha: ${{ inputs.source_sha }}\n"
+                         "      reuse_build_id: ${{ inputs.reuse_build_id }}\n"),
+                encoding="utf-8")
+            workflow.write_text(workflow.read_text(encoding="utf-8").replace(
+                source_pin, controller_sha), encoding="utf-8")
+            git("add", ".github/workflows/prepare-release-candidate.yml",
+                ".github/workflows/promote-release-candidate.yml")
+            git("commit", "-m", "pin release workflows and allow exact build resume")
+            git("push", "origin", "HEAD:main")
             manifest = {
                 "format": "clasflo-release-candidate/v2",
                 "source_sha": source_sha,
@@ -191,7 +214,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 "image_uri": IMAGE_URI,
                 "image_digest": DIGEST,
                 "build_id": BUILD_ID,
-                "controller_sha": "d" * 40,
+                "controller_sha": controller_sha,
                 "promotion_controller_sha": controller_sha,
                 "provenance_verified": True,
                 "prepared_at_utc": "2026-12-09T20:43:20Z",

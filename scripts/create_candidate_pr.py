@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from release_controller import (validate_candidate_manifest, reject_duplicate_candidate,
-                               validate_candidate_workflow_pins)
+                               validate_candidate_workflow_pins, verify_freshness)
 
 
 SECRET_PATTERNS = (
@@ -49,10 +49,14 @@ def main():
     validate_candidate_manifest(manifest)
     if manifest["source_sha"] != source_sha:
         raise SystemExit("prepared manifest does not match the selected application commit")
-    remote_main = run(["git", "ls-remote", "--heads", "origin", "refs/heads/main"], cwd=repo)
-    main_sha = remote_main.split()[0] if remote_main else ""
-    if main_sha != source_sha:
-        raise SystemExit("candidate source is stale because main advanced after preparation")
+    run(["git", "fetch", "--no-tags", "origin",
+         "refs/heads/main:refs/remotes/origin/main"], cwd=repo)
+    main_sha = run(["git", "rev-parse", "refs/remotes/origin/main"], cwd=repo)
+    try:
+        verify_freshness(source_sha, main_sha, repo,
+                         approved_controller_sha=manifest["controller_sha"])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     branch = f"release-candidate/{source_sha[:12]}"
     existing = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=repo)
     try:
@@ -64,10 +68,10 @@ def main():
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    prepare_path = repo / ".github" / "workflows" / "prepare-release-candidate.yml"
-    prepare = prepare_path.read_text(encoding="utf-8")
-    promoter_path = repo / ".github" / "workflows" / "promote-release-candidate.yml"
-    promoter = promoter_path.read_text(encoding="utf-8")
+    prepare_path = ".github/workflows/prepare-release-candidate.yml"
+    promoter_path = ".github/workflows/promote-release-candidate.yml"
+    prepare = run(["git", "show", f"{main_sha}:{prepare_path}"], cwd=repo)
+    promoter = run(["git", "show", f"{main_sha}:{promoter_path}"], cwd=repo)
     try:
         validate_candidate_workflow_pins(manifest, prepare, promoter)
     except ValueError as exc:
