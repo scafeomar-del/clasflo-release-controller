@@ -8,6 +8,7 @@ on:
       promotion_controller_sha: { type: string, required: true }
       source_sha: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
+      schema_evidence_json: { type: string, required: false, default: '' }
       allowed_repository_id: { type: string, required: true }
       allowed_owner_id: { type: string, required: true }
       allowed_actor_id: { type: string, required: true }
@@ -67,15 +68,27 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
-          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
-          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+          SCHEMA_EVIDENCE_JSON: ${{ inputs.schema_evidence_json }}
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_SUPABASE_PROJECT_ID: ${{ inputs.expected_supabase_project_id }}
+          ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+          ALLOWED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          CONTROLLER_SHA: ${{ inputs.controller_sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$SOURCE_SHA" = "$(git -C ../main rev-parse HEAD)"
           git merge-base --is-ancestor "$SOURCE_SHA" "$(git -C ../main rev-parse HEAD)"
-          PYTHONPATH=../controller/scripts python3 -c 'from release_controller import schema_check; import os; print(schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", github_token=os.environ.get("GH_TOKEN"), repo_full_name=os.environ.get("GITHUB_REPOSITORY"), expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"], expected_actor_id=os.environ["EXPECTED_ACTOR_ID"]))'
+          PYTHONPATH=../controller/scripts python3 - <<'PY'
+          from release_controller import schema_check
+          import json, os
+          evidence = json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None
+          schema_check(os.environ["BASELINE_SHA"], os.environ["SOURCE_SHA"], ".", evidence,
+                       os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
+                       os.environ["EXPECTED_SUPABASE_PROJECT_ID"],
+                       os.environ["ALLOWED_ACTOR_ID"], os.environ["ALLOWED_REPOSITORY_ID"],
+                       os.environ["CONTROLLER_SHA"])
+          PY
       - name: Run controller security tests
         run: PYTHONPATH=controller/scripts python3 -m unittest discover -s controller/scripts -p 'test_release_controller.py'
       - name: Classify risk and run focused checks
@@ -172,8 +185,7 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
-          EXPECTED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
-          EXPECTED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+          SCHEMA_EVIDENCE_JSON: ${{ inputs.schema_evidence_json }}
           GH_TOKEN: ${{ github.token }}
           CONTROLLER_SHA: ${{ inputs.controller_sha }}
           PROMOTION_CONTROLLER_SHA: ${{ inputs.promotion_controller_sha }}
@@ -187,6 +199,8 @@ jobs:
           SUPABASE_URL: ${{ inputs.supabase_url }}
           SUPABASE_PUBLISHABLE_KEY: ${{ inputs.supabase_publishable_key }}
           EXPECTED_SUPABASE_PROJECT_ID: ${{ inputs.expected_supabase_project_id }}
+          ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+          ALLOWED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
           CONTROLLER_DIR: ../controller
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -238,3 +252,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
         run: python3 controller/scripts/create_candidate_pr.py
+

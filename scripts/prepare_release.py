@@ -10,8 +10,7 @@ import tarfile
 import tempfile
 import time
 
-from release_controller import (schema_check, discover_schema_evidence,
-                                migration_changes, validate_schema_result,
+from release_controller import (schema_check, validate_schema_result,
                                 validate_candidate_manifest,
                                 verify_artifact_provenance, verify_build_record,
                                 reject_duplicate_candidate, select_build_record)
@@ -62,19 +61,14 @@ def main():
         actual = run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
         if actual != source_sha:
             raise SystemExit("checkout does not match the exact selected source SHA")
-        changes = migration_changes(baseline, source_sha, repo)
-        evidence = None
-        if changes:
-            evidence = discover_schema_evidence(
-                source_sha, os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
-                expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
-                expected_actor_id=os.environ["EXPECTED_ACTOR_ID"],
-            )
+        evidence = json.loads(os.environ["SCHEMA_EVIDENCE_JSON"]) if os.environ.get("SCHEMA_EVIDENCE_JSON") else None
         source_result = schema_check(
             baseline, source_sha, repo, evidence,
             os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
-            expected_repository_id=os.environ.get("EXPECTED_REPOSITORY_ID"),
-            expected_actor_id=os.environ.get("EXPECTED_ACTOR_ID"),
+            os.environ.get("EXPECTED_SUPABASE_PROJECT_ID"),
+            os.environ.get("ALLOWED_ACTOR_ID"),
+            os.environ.get("ALLOWED_REPOSITORY_ID"),
+            os.environ.get("CONTROLLER_SHA"),
         )
         manifest_evidence = evidence if source_result["migration_changes"] else None
         validate_schema_result(source_result, baseline, source_sha, manifest_evidence)
@@ -196,3 +190,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

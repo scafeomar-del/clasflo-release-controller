@@ -12,16 +12,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 MIGRATIONS_DIR = "supabase/migrations/"
-MIGRATION_EVIDENCE_WORKFLOW = ".github/workflows/fortune-frenzy-migration-verification.yml"
-MIGRATION_EVIDENCE_ARTIFACT_PREFIX = "fortune-frenzy-schema-evidence-"
-MIGRATION_REPORT_ARTIFACT_PREFIX = "fortune-frenzy-migration-verification-"
-MAX_EVIDENCE_ARCHIVE_BYTES = 20 * 1024 * 1024
+PRODUCTION_REHEARSAL_MANIFEST = "production-rehearsal-manifest.json"
+PRODUCTION_EVIDENCE_WORKFLOW = ".github/workflows/fortune-frenzy-migration-verification.yml"
+PRODUCTION_EVIDENCE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 HIGH_PREFIXES = ("supabase/", ".github/workflows/", "infra/", "terraform/")
 HIGH_NAMES = {
@@ -131,26 +130,24 @@ def candidate_file_sha256(candidate_sha, path, repo_root):
 
 
 def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
-                 github_token=None, repo_full_name=None, *,
-                 expected_repository_id=None, expected_actor_id=None):
+                 github_token=None, repo_full_name=None,
+                 expected_production_project_ref=None,
+                 expected_actor_id=None, expected_repository_id=None,
+                 expected_controller_sha=None):
     try:
         changes = migration_changes(baseline_sha, candidate_sha, repo_root)
         if not changes:
             return {"compatible": True, "baseline_sha": baseline_sha,
                     "candidate_sha": candidate_sha, "migration_changes": [],
                     "verified_migrations": []}
-        if (evidence is None and expected_repository_id is not None
-                and expected_actor_id is not None):
-            evidence = discover_schema_evidence(
-                candidate_sha, github_token, repo_full_name,
-                expected_repository_id=expected_repository_id,
-                expected_actor_id=expected_actor_id,
-            )
         verified = verify_schema_evidence(
             changes, candidate_sha, repo_root, evidence,
             github_token=github_token, repo_full_name=repo_full_name,
-            expected_repository_id=expected_repository_id,
+            baseline_sha=baseline_sha,
+            expected_production_project_ref=expected_production_project_ref,
             expected_actor_id=expected_actor_id,
+            expected_repository_id=expected_repository_id,
+            expected_controller_sha=expected_controller_sha,
         )
         return {"compatible": True, "baseline_sha": baseline_sha,
                 "candidate_sha": candidate_sha, "migration_changes": changes,
@@ -186,14 +183,18 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
 
     evidence_keys = {
         "independent_verification", "candidate_sha", "verified_migrations", "verification",
+        "production_rehearsal", "controller_sha", "baseline_replay_migrations",
     }
     if not isinstance(evidence, dict) or not evidence_keys.issubset(evidence):
         raise ValueError("candidate schema changes have no complete independent evidence")
     if evidence.get("independent_verification") is not True or evidence.get("candidate_sha") != candidate_sha:
         raise ValueError("candidate schema evidence is not bound to the exact source")
+    if not SHA_RE.fullmatch(evidence.get("controller_sha", "")):
+        raise ValueError("candidate schema evidence has no pinned controller revision")
     evidence_rows = evidence.get("verified_migrations")
-    if (not isinstance(evidence_rows, list) or len(changes) != len(verified)
-            or len(changes) != len(evidence_rows)):
+    context_rows = evidence.get("baseline_replay_migrations")
+    if (not isinstance(evidence_rows, list) or not isinstance(context_rows, list)
+            or len(changes) != len(verified) or len(changes) != len(evidence_rows)):
         raise ValueError("candidate schema evidence is incomplete")
     for change, result_row, evidence_row in zip(changes, verified, evidence_rows):
         if (not isinstance(change, dict) or set(change) != {"status", "path"}
@@ -217,10 +218,26 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
                 or evidence_row.get("source_commit") != candidate_sha
                 or evidence_row.get("sha256") != result_row["sha256"]):
             raise ValueError("independent migration evidence does not match the verified candidate source")
+    changed_paths = {row["path"] for row in changes}
+    seen_paths = set(changed_paths)
+    for row in context_rows:
+        if (not isinstance(row, dict)
+                or set(row) != {"version", "name", "path", "source_commit", "sha256"}
+                or row.get("path") in seen_paths
+                or row.get("source_commit") != candidate_sha
+                or not SHA_RE.fullmatch(row.get("source_commit", ""))
+                or not HEX_RE.fullmatch(row.get("sha256", ""))):
+            raise ValueError("baseline replay migration evidence is malformed or duplicated")
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql", row["path"])
+        if (not match or row.get("version") != match.group(1)
+                or row.get("name") != match.group(2)):
+            raise ValueError("baseline replay migration identity does not match its path")
+        seen_paths.add(row["path"])
     verification = evidence.get("verification")
     verification_keys = {
         "run_id", "head_sha", "run_attempt", "event", "workflow_id", "workflow_path",
         "repository_id", "actor_id", "artifact_id", "artifact_name", "artifact_digest",
+        "controller_sha",
     }
     if (not isinstance(verification, dict)
             or not verification_keys.issubset(verification)
@@ -231,17 +248,29 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
             or type(verification.get("run_attempt")) is not int
             or type(verification.get("workflow_id")) is not int
             or not SHA_RE.fullmatch(verification.get("head_sha", ""))
+            or verification.get("controller_sha") != evidence.get("controller_sha")
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", verification.get("artifact_digest", ""))
             or not all(isinstance(verification.get(key), str) and verification[key]
                        for key in ("event", "workflow_path", "artifact_name"))
             or not all(str(verification.get(key, "")).isdigit()
                        for key in ("repository_id", "actor_id"))):
         raise ValueError("candidate schema evidence verification metadata is invalid")
+    if (verification.get("event") != "workflow_dispatch"
+            or verification.get("workflow_path") != PRODUCTION_EVIDENCE_WORKFLOW):
+        raise ValueError("candidate schema evidence uses an untrusted workflow trigger or path")
+    rehearsal = evidence.get("production_rehearsal")
+    project_ref = rehearsal.get("production_project_ref") if isinstance(rehearsal, dict) else None
+    validate_production_rehearsal_manifest(
+        rehearsal, candidate_sha=candidate_sha, baseline_sha=baseline_sha,
+        expected_project_ref=project_ref,
+        expected_migrations=verified,
+    )
     return schema
 
 
 def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_name,
-                             expected_repository_id, expected_actor_id):
+                             expected_production_project_ref,
+                             expected_actor_id, expected_repository_id):
     """Reauthenticate the migration test artifact and hashes immediately before promotion."""
     validate_candidate_manifest(manifest)
     baseline = manifest["schema_baseline_sha"]
@@ -249,8 +278,10 @@ def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_nam
     evidence = manifest["schema_evidence"]
     actual = schema_check(baseline, candidate, repo_root, evidence,
                           github_token=github_token, repo_full_name=repo_full_name,
+                          expected_production_project_ref=expected_production_project_ref,
+                          expected_actor_id=expected_actor_id,
                           expected_repository_id=expected_repository_id,
-                          expected_actor_id=expected_actor_id)
+                          expected_controller_sha=manifest["controller_sha"])
     validate_schema_result(actual, baseline, candidate, evidence)
     if actual != manifest["schema"]:
         raise ValueError("candidate schema evidence does not match the exact approved source")
@@ -271,104 +302,6 @@ def _github_get_json(url, token):
         raise ValueError(f"GitHub migration evidence request failed: HTTP {exc.code} from {host}{path}") from exc
 
 
-def _github_get_bytes(url, token, *, max_bytes=MAX_EVIDENCE_ARCHIVE_BYTES):
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28"})
-    opener = urllib.request.build_opener(_StripAuthorizationRedirect)
-    try:
-        with opener.open(request, timeout=60) as response:
-            payload = response.read(max_bytes + 1)
-    except urllib.error.HTTPError as exc:
-        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
-        path = urllib.parse.urlsplit(exc.geturl()).path
-        raise ValueError(f"GitHub evidence artifact download failed: HTTP {exc.code} from {host}{path}") from exc
-    if len(payload) > max_bytes:
-        raise ValueError("GitHub evidence artifact exceeds the configured size limit")
-    return payload
-
-
-def _read_single_artifact_file(archive_bytes, expected_name):
-    try:
-        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-            files = [entry for entry in archive.infolist()
-                     if not entry.is_dir() and entry.filename == expected_name]
-            if len(files) != 1 or len(archive.infolist()) > 20:
-                raise ValueError("schema evidence archive does not contain one unique manifest")
-            entry = files[0]
-            if entry.file_size > 2 * 1024 * 1024:
-                raise ValueError("schema evidence manifest exceeds the configured size limit")
-            return archive.read(entry).decode("utf-8")
-    except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
-        raise ValueError("schema evidence artifact is invalid") from exc
-
-
-def discover_schema_evidence(candidate_sha, token, repo_full_name, *,
-                             expected_repository_id, expected_actor_id):
-    """Fetch evidence only from the fixed migration workflow on the exact main SHA."""
-    if (not token or not repo_full_name or "/" not in repo_full_name
-            or not str(expected_repository_id).isdigit()
-            or not str(expected_actor_id).isdigit()
-            or not SHA_RE.fullmatch(candidate_sha or "")):
-        raise ValueError("automatic schema evidence discovery is missing its trusted GitHub policy")
-    api = "https://api.github.com"
-    workflow = _github_get_json(
-        f"{api}/repos/{repo_full_name}/actions/workflows/{MIGRATION_EVIDENCE_WORKFLOW.rsplit('/', 1)[-1]}", token)
-    workflow_id = workflow.get("id")
-    if (type(workflow_id) is not int or workflow.get("path") != MIGRATION_EVIDENCE_WORKFLOW
-            or workflow.get("state") != "active"):
-        raise ValueError("the configured migration evidence workflow is missing or inactive")
-    runs = _github_get_json(
-        f"{api}/repos/{repo_full_name}/actions/workflows/{workflow_id}/runs"
-        f"?head_sha={candidate_sha}&branch=main&event=workflow_dispatch&status=completed&per_page=100",
-        token).get("workflow_runs", [])
-    matching = [run for run in runs if
-                run.get("head_sha") == candidate_sha
-                and run.get("status") == "completed"
-                and run.get("conclusion") == "success"
-                and run.get("event") == "workflow_dispatch"
-                and run.get("workflow_id") == workflow_id
-                and run.get("path") == MIGRATION_EVIDENCE_WORKFLOW
-                and str((run.get("repository") or {}).get("id", "")) == str(expected_repository_id)
-                and str((run.get("actor") or {}).get("id", "")) == str(expected_actor_id)
-                and run.get("head_branch") == "main"]
-    if not matching:
-        raise ValueError("no successful trusted migration verification run exists for this exact source SHA")
-    matching.sort(key=lambda row: (row.get("run_number", 0), row.get("run_attempt", 0)), reverse=True)
-    run = matching[0]
-    artifacts = _github_get_json(
-        f"{api}/repos/{repo_full_name}/actions/runs/{run['id']}/artifacts?per_page=100", token
-    ).get("artifacts", [])
-    expected_name = f"{MIGRATION_EVIDENCE_ARTIFACT_PREFIX}{run['id']}"
-    candidates = [row for row in artifacts if row.get("name") == expected_name]
-    if (len(candidates) != 1 or candidates[0].get("expired") is not False
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", candidates[0].get("digest") or "")):
-        raise ValueError("the trusted run has no unique, retained schema evidence artifact")
-    artifact = candidates[0]
-    payload = _github_get_bytes(
-        f"{api}/repos/{repo_full_name}/actions/artifacts/{artifact['id']}/zip", token)
-    if "sha256:" + hashlib.sha256(payload).hexdigest() != artifact["digest"]:
-        raise ValueError("schema evidence artifact digest does not match GitHub")
-    manifest = json.loads(_read_single_artifact_file(payload, "fortune-frenzy-evidence.json"))
-    verification = manifest.get("verification") if isinstance(manifest, dict) else None
-    if not isinstance(verification, dict):
-        raise ValueError("schema evidence artifact has no authenticated run metadata")
-    expected = {
-        "run_id": run["id"], "run_attempt": run.get("run_attempt"),
-        "head_sha": candidate_sha, "workflow_id": workflow_id,
-        "workflow_path": MIGRATION_EVIDENCE_WORKFLOW,
-        "event": "workflow_dispatch", "repository_id": str(expected_repository_id),
-        "actor_id": str(expected_actor_id),
-    }
-    for key, value in expected.items():
-        actual = verification.get(key)
-        if (str(actual) != str(value) if key in {"repository_id", "actor_id"}
-                else actual != value):
-            raise ValueError(f"schema evidence manifest does not match its trusted run: {key}")
-    return manifest
-
-
 class _StripAuthorizationRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
         redirected = super().redirect_request(request, fp, code, message, headers, new_url)
@@ -384,8 +317,9 @@ class _StripAuthorizationRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes, *,
-                              expected_repository_id, expected_actor_id):
+def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
+                               expected_rehearsal, expected_actor_id,
+                               expected_repository_id):
     if not token or not repo_full_name or "/" not in repo_full_name:
         raise ValueError("schema evidence cannot be authenticated without read-only GitHub access")
     verification = evidence.get("verification")
@@ -405,23 +339,24 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
     expected = {
         "id": run_id, "head_sha": run_head_sha, "status": "completed",
         "conclusion": "success", "run_attempt": verification.get("run_attempt"),
-        "event": "workflow_dispatch",
+        "event": verification.get("event"),
         "workflow_id": verification.get("workflow_id"),
-        "path": MIGRATION_EVIDENCE_WORKFLOW,
-        "head_branch": "main",
+        "path": verification.get("workflow_path"),
     }
+    if verification.get("event") != "workflow_dispatch":
+        raise ValueError("migration evidence must come from a manual release-evidence run")
+    if verification.get("workflow_path") != PRODUCTION_EVIDENCE_WORKFLOW:
+        raise ValueError("migration evidence came from an untrusted workflow path")
     for key, value in expected.items():
         if value is None or run.get(key) != value:
             raise ValueError(f"migration verification run does not match: {key}")
     repository_id = str(run.get("repository", {}).get("id", ""))
     actor_id = str(run.get("actor", {}).get("id", ""))
-    if (repository_id != str(expected_repository_id if expected_repository_id is not None
-                             else verification.get("repository_id"))
-            or repository_id != str(verification.get("repository_id"))):
+    if (repository_id != str(verification.get("repository_id"))
+            or repository_id != str(expected_repository_id)):
         raise ValueError("migration verification run came from a different repository")
-    if (actor_id != str(expected_actor_id if expected_actor_id is not None
-                        else verification.get("actor_id"))
-            or actor_id != str(verification.get("actor_id"))):
+    if (actor_id != str(verification.get("actor_id"))
+            or actor_id != str(expected_actor_id)):
         raise ValueError("migration verification run came from an unexpected actor")
     artifacts = _github_get_json(
         f"{api}/repos/{repo_full_name}/actions/runs/{run_id}/artifacts?per_page=100",
@@ -429,44 +364,64 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
     artifact = next((row for row in artifacts if row.get("id") == artifact_id), None)
     if (not artifact or artifact.get("expired") is not False
             or artifact.get("digest") != artifact_digest
-            or artifact.get("name") != verification.get("artifact_name")
-            or artifact.get("name") != f"{MIGRATION_REPORT_ARTIFACT_PREFIX}{run_id}"):
+            or artifact.get("name") != verification.get("artifact_name")):
         raise ValueError("migration verification artifact is missing, expired, or substituted")
-    archive_bytes = _github_get_bytes(
-        f"{api}/repos/{repo_full_name}/actions/artifacts/{artifact_id}/zip", token)
+    request = urllib.request.Request(
+        f"{api}/repos/{repo_full_name}/actions/artifacts/{artifact_id}/zip",
+        headers={"Authorization": f"token {token}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"})
+    opener = urllib.request.build_opener(_StripAuthorizationRedirect)
+    try:
+        with opener.open(request, timeout=60) as response:
+            archive_bytes = response.read()
+    except urllib.error.HTTPError as exc:
+        host = urllib.parse.urlsplit(exc.geturl()).hostname or "unknown host"
+        raise ValueError(f"migration evidence artifact download failed: HTTP {exc.code} from {host}") from exc
     if "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != artifact_digest:
         raise ValueError("migration verification artifact digest does not match GitHub")
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-            reports = [entry for entry in archive.infolist()
-                       if not entry.is_dir() and
-                       (entry.filename.endswith("/migration-verification.txt")
-                        or entry.filename == "migration-verification.txt")]
+            reports = [name for name in archive.namelist()
+                       if name.endswith("/migration-verification.txt")
+                       or name == "migration-verification.txt"]
             if len(reports) != 1:
                 raise ValueError("focused verification artifact has no unique migration report")
-            if len(archive.infolist()) > 20 or reports[0].file_size > 2 * 1024 * 1024:
-                raise ValueError("focused verification artifact exceeds the configured size limits")
             report = archive.read(reports[0]).decode("utf-8")
+            manifests = [name for name in archive.namelist()
+                         if name.endswith("/" + PRODUCTION_REHEARSAL_MANIFEST)
+                         or name == PRODUCTION_REHEARSAL_MANIFEST]
+            if len(manifests) != 1:
+                raise ValueError("focused verification artifact has no unique production rehearsal manifest")
+            rehearsal = json.loads(archive.read(manifests[0]).decode("utf-8"))
     except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
         raise ValueError("focused verification artifact is invalid") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError("production rehearsal manifest is invalid JSON") from exc
     reported_hashes = re.findall(
         r"^Applied candidate SQL: ([0-9a-f]{64})$", report, flags=re.MULTILINE)
     if sorted(reported_hashes) != sorted(expected_hashes):
         raise ValueError("focused migration report hashes differ from the exact candidate commit")
+    if rehearsal != expected_rehearsal:
+        raise ValueError("production rehearsal artifact does not match the authenticated evidence manifest")
 
 
 def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
-                           github_token=None, repo_full_name=None, *,
-                           expected_repository_id=None, expected_actor_id=None):
+                           github_token=None, repo_full_name=None, *, baseline_sha,
+                           expected_production_project_ref, expected_actor_id,
+                           expected_repository_id, expected_controller_sha):
     if not isinstance(evidence, dict) or evidence.get("independent_verification") is not True:
         raise ValueError("schema changes need independently verified migration evidence")
     if evidence.get("candidate_sha") != candidate_sha:
         raise ValueError("schema evidence candidate commit differs from the exact selected commit")
+    if evidence.get("controller_sha") != expected_controller_sha or not SHA_RE.fullmatch(expected_controller_sha or ""):
+        raise ValueError("schema evidence is not bound to the pinned release controller")
     verification = evidence.get("verification")
     if not isinstance(verification, dict) or verification.get("head_sha") != candidate_sha:
         raise ValueError("migration verification run is not tied to the exact selected source")
     records = evidence.get("verified_migrations")
-    if not isinstance(records, list):
+    context_records = evidence.get("baseline_replay_migrations")
+    if not isinstance(records, list) or not isinstance(context_records, list):
         raise ValueError("schema evidence is missing exact candidate migration records")
     by_path = {}
     for row in records:
@@ -502,13 +457,98 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
         expected_hashes.append(actual_digest)
         verified.append({"path": change["path"], "version": version,
                          "name": name, "sha256": actual_digest})
-    if len(by_path) != len(changes):
-        raise ValueError("schema evidence includes migrations outside this exact candidate")
+    changed_paths = {change["path"] for change in changes}
+    if not changed_paths.issubset(by_path):
+        raise ValueError("schema evidence omits an exact candidate migration")
+    context_paths = set()
+    for row in context_records:
+        if not isinstance(row, dict):
+            raise ValueError("schema evidence has a malformed baseline replay record")
+        path = row.get("path")
+        if (not isinstance(path, str) or path in changed_paths or path in by_path
+                or row.get("source_commit") != candidate_sha
+                or not SHA_RE.fullmatch(row.get("source_commit", ""))
+                or not isinstance(row.get("sha256"), str)
+                or not HEX_RE.fullmatch(row.get("sha256", ""))):
+            raise ValueError("schema evidence includes an invalid baseline replay migration")
+        match = re.fullmatch(r"supabase/migrations/(\d{14})_(.+)\.sql", path)
+        if (not match or row.get("version") != match.group(1)
+                or row.get("name") != match.group(2)):
+            raise ValueError("baseline replay migration identity does not match its exact path")
+        candidate_digest = candidate_file_sha256(candidate_sha, path, repo_root)
+        baseline_digest = candidate_file_sha256(baseline_sha, path, repo_root)
+        if (candidate_digest != row["sha256"] or baseline_digest != candidate_digest):
+            raise ValueError("baseline replay migration is not byte-identical to the trusted baseline")
+        context_paths.add(path)
+        expected_hashes.append(candidate_digest)
+    if context_paths != {row["path"] for row in context_records}:
+        raise ValueError("baseline replay migration evidence is incomplete")
+    rehearsal = evidence.get("production_rehearsal")
+    validate_production_rehearsal_manifest(
+        rehearsal, candidate_sha=candidate_sha, baseline_sha=baseline_sha,
+        expected_project_ref=expected_production_project_ref,
+        expected_migrations=verified,
+    )
     _verify_migration_test_run(
-        evidence, github_token, repo_full_name, expected_hashes,
-        expected_repository_id=expected_repository_id,
-        expected_actor_id=expected_actor_id)
+        evidence, github_token, repo_full_name, expected_hashes, rehearsal,
+        expected_actor_id, expected_repository_id)
     return verified
+
+
+def validate_production_rehearsal_manifest(manifest, *, candidate_sha, baseline_sha,
+                                           expected_project_ref, expected_migrations):
+    """Validate the privacy-minimized rehearsal claims bound to the candidate."""
+    expected_keys = {
+        "format", "candidate_sha", "schema_baseline_sha", "rehearsed_source_sha",
+        "production_project_ref", "captured_at_utc", "schema_fingerprint_sha256",
+        "migration_ledger_sha256", "migration_count", "latest_migration",
+        "bundle_sha256", "migrations", "rehearsal",
+    }
+    if not isinstance(manifest, dict) or set(manifest) != expected_keys:
+        raise ValueError("production rehearsal manifest is incomplete or contains unexpected fields")
+    if (manifest.get("format") != "clasflo-production-rehearsal/v1"
+            or manifest.get("candidate_sha") != candidate_sha
+            or manifest.get("schema_baseline_sha") != baseline_sha
+            or manifest.get("production_project_ref") != expected_project_ref
+            or not SHA_RE.fullmatch(manifest.get("rehearsed_source_sha", ""))):
+        raise ValueError("production rehearsal manifest is bound to a different project, baseline, or commit")
+    for key in ("schema_fingerprint_sha256", "migration_ledger_sha256", "bundle_sha256"):
+        if not HEX_RE.fullmatch(manifest.get(key, "")):
+            raise ValueError("production rehearsal manifest has an invalid fingerprint or digest")
+    latest = manifest.get("latest_migration")
+    if (type(manifest.get("migration_count")) is not int or manifest["migration_count"] < 1
+            or not isinstance(latest, dict) or set(latest) != {"version", "name"}
+            or not re.fullmatch(r"\d{14}", latest.get("version", ""))
+            or not isinstance(latest.get("name"), str) or not latest["name"]):
+        raise ValueError("production rehearsal manifest has an invalid migration ledger baseline")
+    try:
+        captured = datetime.fromisoformat(manifest["captured_at_utc"].replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        raise ValueError("production rehearsal baseline timestamp is invalid")
+    if captured.tzinfo is None:
+        raise ValueError("production rehearsal baseline timestamp must be timezone-aware")
+    age = (datetime.now(timezone.utc) - captured.astimezone(timezone.utc)).total_seconds()
+    if age < -300 or age > PRODUCTION_EVIDENCE_MAX_AGE_SECONDS:
+        raise ValueError("production rehearsal baseline is expired or from the future")
+    migrations = manifest.get("migrations")
+    expected = [{"path": row["path"], "sha256": row["sha256"]} for row in expected_migrations]
+    if migrations != expected:
+        raise ValueError("production rehearsal migrations do not match the exact candidate paths and hashes")
+    results = manifest.get("rehearsal")
+    result_keys = {
+        "passed", "restored_production_schema", "existing_objects_modified",
+        "existing_objects_removed", "new_objects_outside_scope", "security_checks_passed",
+        "synthetic_authorization_check_passed",
+    }
+    if not isinstance(results, dict) or set(results) != result_keys:
+        raise ValueError("production rehearsal results are incomplete")
+    if (results.get("passed") is not True
+            or results.get("restored_production_schema") is not True
+            or results.get("security_checks_passed") is not True
+            or results.get("synthetic_authorization_check_passed") is not True
+            or any(type(results.get(key)) is not int or results[key] != 0 for key in (
+                "existing_objects_modified", "existing_objects_removed", "new_objects_outside_scope"))):
+        raise ValueError("production rehearsal did not pass or changed out-of-scope objects")
 
 def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
                         source_archive_sha256, source_uri):
@@ -793,3 +833,4 @@ def restore_traffic(run, prior_traffic, service, project, region):
     else:
         run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
              "--region", region, "--to-latest=0", "--quiet"], capture=False, timeout=600)
+
