@@ -1431,6 +1431,60 @@ on:
             verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
                              approved_controller_sha=approved_sha)
 
+    def test_freshness_allows_only_exact_production_build_resume_configuration(self):
+        path = ".github/workflows/prepare-production-release-candidate.yml"
+        approved_sha = "a" * 40
+        old_sha = "b" * 40
+        prepare_path = self.root / path
+        prepare_path.write_text(
+            "name: Prepare production candidate\non:\n  workflow_dispatch:\n    inputs:\n"
+            "      source_sha:\n        description: Exact current main SHA\n        required: true\n        type: string\n"
+            "jobs:\n  prepare:\n    with:\n      source_sha: ${{ inputs.source_sha }}\n"
+            f"      controller_sha: {old_sha}\n      promotion_controller_sha: {old_sha}\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{old_sha}\n",
+            encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-m", "production preparation caller baseline")
+        source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        original = prepare_path.read_text(encoding="utf-8")
+        current = original.replace(old_sha, approved_sha).replace(
+            "        type: string\n",
+            "        type: string\n"
+            "      reuse_build_id:\n"
+            "        description: Reuse a previously successful verified Cloud Build\n"
+            "        required: false\n"
+            "        type: string\n").replace(
+                "      source_sha: ${{ inputs.source_sha }}\n",
+                "      source_sha: ${{ inputs.source_sha }}\n"
+                "      reuse_build_id: ${{ inputs.reuse_build_id }}\n")
+        prepare_path.write_text(current, encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-m", "pin production controller and add exact build resume input")
+        approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(source, approved, self.root, approved_controller_sha=approved_sha)
+
+        prepare_path.write_text(current.replace(
+            "description: Exact current main SHA", "description: changed unrelated workflow text"),
+            encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-m", "change unrelated production workflow content")
+        with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+            verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                             self.root, approved_controller_sha=approved_sha)
+
+        self.git("reset", "--hard", approved)
+        prepare_path.write_text(current.replace(
+            "${{ inputs.reuse_build_id }}", "${{ inputs.source_sha }}"), encoding="utf-8")
+        self.git("add", path)
+        self.git("commit", "-m", "forward an incorrect production resume value")
+        with self.assertRaisesRegex(ValueError, "resume configuration"):
+            verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                             self.root, approved_controller_sha=approved_sha)
+
+        with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
+            verify_freshness(source, approved, self.root, approved_controller_sha="c" * 40)
+
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
         candidate_sha = "a" * 40
