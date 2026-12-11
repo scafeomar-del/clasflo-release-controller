@@ -1062,6 +1062,27 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
         self.assertIn("intotoStatement", compatible["provenance_summary"]["provenance"][0]["build"])
 
+    def test_slsa_v1_accepts_exact_project_id_invocation_and_rejects_another_project(self):
+        payload = self._cloud_build_provenance_fixture("inline")
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["runDetails"]["metadata"]["invocationId"] = (
+            f"https://cloudbuild.googleapis.com/v1/projects/demo/locations/us-east1/builds/{BUILD_ID}")
+        compatible = slsa_verifier_compatible_payload(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+        self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
+
+        statement["predicate"]["runDetails"]["metadata"]["invocationId"] = (
+            f"https://cloudbuild.googleapis.com/v1/projects/another-project/locations/us-east1/builds/{BUILD_ID}")
+        with self.assertRaisesRegex(ValueError, "did not independently match"):
+            slsa_verifier_compatible_payload(
+                payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+                project_id="demo", project_number="123456789", region="us-east1",
+                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
     def test_slsa_compatibility_rejects_either_record_when_its_identity_or_digest_differs(self):
         mutations = (
             (0, lambda statement: statement["predicate"]["runDetails"].__setitem__(
