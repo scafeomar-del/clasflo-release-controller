@@ -1405,6 +1405,19 @@ def identity_token_command(service_account, audience):
     return ["gcloud", "auth", "print-identity-token", "--impersonate-service-account",
             service_account, "--audiences", audience, "--include-email"]
 
+def sanitized_cli_error(exc):
+    """Return actionable CLI diagnostics without exposing bearer tokens or credentials."""
+    output = getattr(exc, "stderr", None) or getattr(exc, "output", None) or str(exc)
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    output = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", output)
+    output = re.sub(r"ya29\.[A-Za-z0-9._~-]+", "[REDACTED]", output)
+    output = re.sub(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", output)
+    output = re.sub(r"(?i)(access[_ -]?token|id[_ -]?token|authorization)\s*[:=]\s*[^,\s]+",
+                    r"\1=[REDACTED]", output)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return " ".join(lines[-3:])[:1000]
+
 
 def load_json(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))

@@ -46,6 +46,7 @@ from release_controller import (
     validate_current_promotion_workflow,
     find_resumable_candidate_url,
     identity_token_command,
+    sanitized_cli_error,
 )
 from prepare_release import cloud_build_options, discover_candidate_schema_evidence
 import promote_release
@@ -412,6 +413,18 @@ class ReleaseControllerTests(unittest.TestCase):
                                   ("promoter@example.com", "http://service.example")):
             with self.subTest(account=account), self.assertRaisesRegex(ValueError, "identity parameters"):
                 identity_token_command(account, audience)
+
+    def test_sanitized_cli_error_preserves_reason_and_redacts_credentials(self):
+        error = SimpleNamespace(stderr=(
+            "ERROR: permission denied for access_token=ya29.secret-value "
+            "Bearer abc.def.ghi eyJabcdefgh.payload.signature"
+        ))
+        output = sanitized_cli_error(error)
+        self.assertIn("permission denied", output)
+        self.assertNotIn("secret-value", output)
+        self.assertNotIn("abc.def.ghi", output)
+        self.assertNotIn("eyJabcdefgh.payload.signature", output)
+        self.assertIn("[REDACTED]", output)
 
     def test_no_migration_diff_passes_without_historical_reconciliation(self):
         result = schema_check(self.baseline, self.candidate, self.root)
