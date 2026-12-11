@@ -1415,6 +1415,7 @@ def restore_traffic(run, prior_traffic, service, project, region):
     if routes:
         run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
              "--region", region, f"--to-revisions={routes}", "--quiet"], capture=False, timeout=600)
+    # A newly created service has no prior traffic. The candidate was deployed
+    # with --no-traffic, so a failed promotion already leaves it dark.
     else:
-        run(["gcloud", "run", "services", "update-traffic", service, "--project", project,
-             "--region", region, "--to-latest=0", "--quiet"], capture=False, timeout=600)
+        return
