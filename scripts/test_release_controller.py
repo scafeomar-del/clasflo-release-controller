@@ -100,6 +100,16 @@ BUILD_STEPS = [
 
 
 class ReleaseControllerTests(unittest.TestCase):
+    @patch.object(promote_release, "run")
+    @patch.object(promote_release, "verify_production_candidate_only")
+    @patch.object(promote_release, "check_emergency_stop")
+    def test_production_verify_only_returns_before_isolated_promotion(self, stop, verify, run):
+        with patch.dict(os.environ, {"CANDIDATE_ENVIRONMENT": "production", "VERIFY_ONLY": "true"}):
+            promote_release.main()
+        stop.assert_called_once()
+        verify.assert_called_once()
+        run.assert_not_called()
+
     def test_candidate_manifest_is_strict_release_metadata(self):
         manifest = {
             "format": "clasflo-release-candidate/v2",
