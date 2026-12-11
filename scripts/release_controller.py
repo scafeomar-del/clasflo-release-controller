@@ -683,8 +683,14 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         raise ValueError("Artifact Registry returned a different image digest")
     if summary.get("fully_qualified_digest") != f"{image_uri}@{digest}":
         raise ValueError("Artifact Registry digest reference does not match the candidate")
-    build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/{project_number}/"
-                 f"locations/{region}/builds/{build_id}")
+    build_uris = {
+        f"https://cloudbuild.googleapis.com/v1/projects/{project_number}/locations/{region}/builds/{build_id}",
+        f"https://cloudbuild.googleapis.com/v1/projects/{project_id}/locations/{region}/builds/{build_id}",
+    }
+    build_resource_names = {
+        f"projects/{project_number}/locations/{region}/builds/{build_id}",
+        f"projects/{project_id}/locations/{region}/builds/{build_id}",
+    }
     provenance = payload.get("provenance_summary", {}).get("provenance", [])
     if not isinstance(provenance, list) or not provenance:
         raise ValueError("Artifact Registry returned no signed Cloud Build provenance")
@@ -768,9 +774,8 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                           substitutions.get("_SOURCE_ARCHIVE_SHA256") == source_archive_sha256 and
                           source_material_matches)
         resource_name = (arguments.get("name", "") if v1 is None else substitutions.get("name", ""))
-        invocation_matches = (invocation == build_uri or
-                              (invocation == build_id and resource_name ==
-                               f"projects/{project_number}/locations/{region}/builds/{build_id}"))
+        invocation_matches = (invocation in build_uris or
+                              (invocation == build_id and resource_name in build_resource_names))
         if invocation_matches and subject_matches and source_matches:
             valid_records.append(("v1" if v1 is not None else "v0.1", record))
     versions = [version for version, _ in valid_records]
