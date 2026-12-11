@@ -1414,6 +1414,13 @@ class ReleaseControllerTests(unittest.TestCase):
         ):
             self.assertIn(required, workflow)
 
+    def test_promotion_verification_step_receives_expected_owner_id(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/promote.yml").read_text(encoding="utf-8")
+        step_name = "      - name: Verify approval and promote the exact digest\n"
+        self.assertEqual(workflow.count(step_name), 1)
+        step = workflow.split(step_name, 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("EXPECTED_OWNER_ID: ${{ inputs.allowed_owner_id }}", step)
+
     def test_current_promotion_caller_contract_rejects_permission_and_dispatch_drift(self):
         current = "a" * 40
         candidate = "b" * 40
