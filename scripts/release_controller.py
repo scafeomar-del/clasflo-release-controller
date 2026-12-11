@@ -1356,6 +1356,15 @@ def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, ima
         raise ValueError("this exact image digest already has a Cloud Run revision")
 
 
+def validate_health_probe_token(token, token_audience, service_url):
+    """Require the workflow-minted token to target the exact Cloud Run service audience."""
+    if (not isinstance(token, str) or not token
+            or not isinstance(service_url, str) or not service_url.startswith("https://")
+            or token_audience != service_url):
+        raise ValueError("candidate health token is missing or bound to a different service audience")
+    return token
+
+
 def find_resumable_candidate_url(revisions, service_data, image, tag="approved-candidate"):
     """Resume only the unique exact-digest revision already tagged with zero traffic."""
     if not isinstance(revisions, list) or not isinstance(service_data, dict):
