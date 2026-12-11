@@ -677,7 +677,7 @@ def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
 
 def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_id, project_number, region,
                                source_sha, source_archive_sha256, source_uri,
-                               resolved_source_uri=None):
+                               resolved_source_uri=None, required_versions=None):
     summary = payload.get("image_summary", {})
     if summary.get("digest") != digest:
         raise ValueError("Artifact Registry returned a different image digest")
@@ -778,6 +778,8 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
     if len(versions) != len(set(versions)):
         raise ValueError("Cloud Build provenance has no unique matching signed statement")
+    if required_versions is not None and set(versions) != set(required_versions):
+        raise ValueError("Cloud Build provenance records did not independently match the expected build")
     return next((record for version, record in valid_records if version == "v1"),
                 valid_records[0][1])
 
@@ -885,7 +887,7 @@ def slsa_verifier_compatible_payload(payload, *, image_uri, digest, build_id, pr
         payload, image_uri=image_uri, digest=digest, build_id=build_id, project_id=project_id,
         project_number=project_number, region=region, source_sha=source_sha,
         source_archive_sha256=source_archive_sha256, source_uri=source_uri,
-        resolved_source_uri=resolved_source_uri,
+        resolved_source_uri=resolved_source_uri, required_versions={"v1", "v0.1"},
     )
     records = payload["provenance_summary"]["provenance"]
     v1 = [row for row in records if "inTotoSlsaProvenanceV1" in row.get("build", {})]
@@ -899,7 +901,7 @@ def slsa_verifier_compatible_payload(payload, *, image_uri, digest, build_id, pr
         compatible, image_uri=image_uri, digest=digest, build_id=build_id, project_id=project_id,
         project_number=project_number, region=region, source_sha=source_sha,
         source_archive_sha256=source_archive_sha256, source_uri=source_uri,
-        resolved_source_uri=resolved_source_uri,
+        resolved_source_uri=resolved_source_uri, required_versions={"v0.1"},
     )
     return compatible
     raise ValueError("No signed Cloud Build provenance matched the exact digest and build ID")
@@ -1083,18 +1085,69 @@ def check_emergency_stop(value):
         raise ValueError("emergency stop is active; promotion is disabled")
 
 
-def verify_freshness(source_sha, main_first_parent_sha, repo_root=None):
+def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None):
     if source_sha == main_first_parent_sha:
         return
     if repo_root is None or not SHA_RE.fullmatch(source_sha or "") or not SHA_RE.fullmatch(main_first_parent_sha or ""):
         raise ValueError("candidate is stale: main advanced after the exact source commit was selected")
     run_git(repo_root, "merge-base", "--is-ancestor", source_sha, main_first_parent_sha)
     changed = run_git(repo_root, "diff", "--name-only", source_sha, main_first_parent_sha).stdout.decode().splitlines()
-    if any(not ((path.startswith(".release/candidates/") and path.endswith(".json"))
-                or path in RELEASE_WORKFLOW_PIN_FILES)
-           for path in changed):
+    metadata_paths = [path for path in changed
+                      if path.startswith(".release/candidates/") and path.endswith(".json")]
+    workflow_paths = [path for path in changed if path in RELEASE_WORKFLOW_PIN_FILES]
+    if len(metadata_paths) == len(changed):
+        return
+    if (not changed or approved_controller_sha is None
+            or not SHA_RE.fullmatch(approved_controller_sha)
+            or len(metadata_paths) + len(workflow_paths) != len(changed)):
         raise ValueError("candidate is stale: application or release-control files changed after source selection")
+    if not workflow_paths:
+        return
 
+    # The sole workflow exception is the reviewed controller pin plus the exact,
+    # metadata-only resume input. Normalize those values, then require every
+    # remaining byte in the caller workflows to be identical to the candidate.
+    for path in workflow_paths:
+        original = run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
+        current = run_git(repo_root, "show", f"{main_first_parent_sha}:{path}").stdout.decode()
+        if path.endswith("prepare-release-candidate.yml"):
+            resume_block = (
+                "      reuse_build_id:\n"
+                "        description: Reuse a previously successful verified Cloud Build\n"
+                "        required: false\n"
+                "        type: string\n")
+            resume_forward = "      reuse_build_id: ${{ inputs.reuse_build_id }}\n"
+            if original.count("reuse_build_id:") or current.count(resume_block) != 1 or current.count(resume_forward) != 1:
+                raise ValueError("candidate is stale: resume configuration differs from the reviewed input")
+            current = current.replace(resume_block, "").replace(resume_forward, "")
+        def normalize_pins(content, *, enforce_approved):
+            normalized = []
+            pin_count = 0
+            for line in content.splitlines(keepends=True):
+                patterns = (
+                    r"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/(?:prepare|promote)\.yml@)([0-9a-f]{40})(\s*)$",
+                    r"^(\s*(?:controller_sha|promotion_controller_sha): )([0-9a-f]{40})(\s*)$",
+                    r"^(\s*preparation_controller_shas_json: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
+                )
+                for pattern in patterns:
+                    match = re.match(pattern, line.rstrip("\n"))
+                    if match:
+                        sha = match.group(2)
+                        if enforce_approved and sha != approved_controller_sha:
+                            raise ValueError("candidate is stale: controller pin does not match approved SHA")
+                        newline = "\n" if line.endswith("\n") else ""
+                        line = match.group(1) + "PIN" + "".join(match.groups()[2:]) + newline
+                        pin_count += 1
+                        break
+                normalized.append(line)
+            return "".join(normalized), pin_count
+
+        normalized_original, original_pin_count = normalize_pins(original, enforce_approved=False)
+        normalized_current, current_pin_count = normalize_pins(current, enforce_approved=True)
+        if not original_pin_count or current_pin_count != original_pin_count:
+            raise ValueError("candidate is stale: controller pin set changed unexpectedly")
+        if normalized_current != normalized_original:
+            raise ValueError("candidate is stale: workflow changes exceed the approved pin and resume configuration")
 
 def reject_duplicate_candidate(*, existing_branch, existing_image_revisions, image):
     if existing_branch:

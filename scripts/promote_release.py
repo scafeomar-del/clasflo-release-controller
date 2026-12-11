@@ -66,7 +66,7 @@ def main():
     try:
         verify_human_authorization(pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
                                    commit_sha=commit, source_sha=first_parent)
-        verify_freshness(source_sha, first_parent, repo_root=".")
+        verify_freshness(source_sha, first_parent, repo_root=".", approved_controller_sha=controller_sha)
     except ValueError as exc:
         raise SystemExit(str(exc))
     baseline = os.environ["SCHEMA_BASELINE_SHA"]

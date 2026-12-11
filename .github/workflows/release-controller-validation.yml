@@ -1,0 +1,26 @@
+name: Release controller validation
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/release_controller.py'
+      - 'scripts/prepare_release.py'
+      - 'scripts/promote_release.py'
+      - 'scripts/test_release_controller.py'
+      - '.github/workflows/prepare.yml'
+      - '.github/workflows/promote.yml'
+      - '.github/workflows/release-controller-validation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  focused-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Run focused controller validation
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_release_controller.py'
+          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py
+          git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"

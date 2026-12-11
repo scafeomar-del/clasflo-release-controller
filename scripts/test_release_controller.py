@@ -239,6 +239,19 @@ class ReleaseControllerTests(unittest.TestCase):
         workflow_path = self.root / ".github/workflows/fortune-frenzy-migration-verification.yml"
         workflow_path.parent.mkdir(parents=True)
         workflow_path.write_text("name: trusted migration verifier\n", encoding="utf-8")
+        old_pin = "b" * 40
+        prepare_path = self.root / ".github/workflows/prepare-release-candidate.yml"
+        promote_path = self.root / ".github/workflows/promote-release-candidate.yml"
+        prepare_path.write_text(
+            "name: Prepare\non:\n  workflow_dispatch:\n    inputs:\n      source_sha:\n"
+            "        description: Exact main commit to prepare\n        required: true\n        type: string\n"
+            "jobs:\n  prepare:\n    uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@" + old_pin + "\n"
+            "    with:\n      controller_sha: " + old_pin + "\n      promotion_controller_sha: " + old_pin + "\n",
+            encoding="utf-8")
+        promote_path.write_text(
+            "name: Promote\njobs:\n  promote:\n    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@" + old_pin + "\n"
+            "    with:\n      controller_sha: " + old_pin + "\n      preparation_controller_shas_json: '[\"" + old_pin + "\"]'\n",
+            encoding="utf-8")
         (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-m", "baseline")
@@ -1049,6 +1062,31 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
         self.assertIn("intotoStatement", compatible["provenance_summary"]["provenance"][0]["build"])
 
+    def test_slsa_compatibility_rejects_either_record_when_its_identity_or_digest_differs(self):
+        mutations = (
+            (0, lambda statement: statement["predicate"]["runDetails"].__setitem__(
+                "metadata", {"invocationId": "https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/other"})),
+            (0, lambda statement: statement["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"].__setitem__(
+                "sha256", "d" * 64)),
+            (0, lambda statement: statement["subject"][0]["digest"].__setitem__("sha256", "d" * 64)),
+            (1, lambda statement: statement["slsaProvenance"]["metadata"].__setitem__(
+                "buildInvocationId", "https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/other")),
+            (1, lambda statement: statement["slsaProvenance"]["materials"][0]["digest"].__setitem__(
+                "sha256", "d" * 64)),
+            (1, lambda statement: statement["subject"][0]["digest"].__setitem__("sha256", "d" * 64)),
+        )
+        for index, mutate in mutations:
+            payload = self._cloud_build_provenance_fixture("inline")
+            record = payload["provenance_summary"]["provenance"][index]
+            statement = record["build"].get("inTotoSlsaProvenanceV1", record["build"].get("intotoStatement"))
+            mutate(statement)
+            with self.subTest(record=index, statement=statement), self.assertRaises(ValueError):
+                slsa_verifier_compatible_payload(
+                    payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+                    project_id="demo", project_number="123456789", region="us-east1",
+                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                    source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
     def test_cloud_build_provenance_rejects_malformed_missing_unexpected_and_mismatched_data(self):
         cases = []
         missing = self._cloud_build_provenance_fixture("inline", legacy=False)
@@ -1170,20 +1208,45 @@ class ReleaseControllerTests(unittest.TestCase):
     def test_freshness_allows_only_pinned_release_caller_updates_after_source(self):
         files = [".github/workflows/prepare-release-candidate.yml",
                  ".github/workflows/promote-release-candidate.yml"]
+        approved_sha = "a" * 40
+        old_sha = "b" * 40
         for path in files:
             file_path = self.root / path
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            file_path.write_text("uses: controller@reviewed-sha\n", encoding="utf-8")
+            file_path.write_text(file_path.read_text().replace(old_sha, approved_sha), encoding="utf-8")
+        prepare_path = self.root / files[0]
+        with prepare_path.open("a", encoding="utf-8") as stream:
+            stream.write("      reuse_build_id:\n        description: Reuse a previously successful verified Cloud Build\n"
+                         "        required: false\n        type: string\n      reuse_build_id: ${{ inputs.reuse_build_id }}\n")
         self.git("add", *files)
-        self.git("commit", "-m", "pin the reviewed release controller")
+        self.git("commit", "-m", "pin controller and add exact build resume input")
         workflow_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        verify_freshness(self.candidate, workflow_commit, self.root)
+        verify_freshness(self.candidate, workflow_commit, self.root, approved_controller_sha=approved_sha)
+
+        prepare_path.write_text(prepare_path.read_text().replace("description: Exact main commit to prepare", "description: changed unrelated text"), encoding="utf-8")
+        self.git("add", files[0])
+        self.git("commit", "-m", "change unrelated workflow content")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+            verify_freshness(self.candidate, changed_commit, self.root, approved_controller_sha=approved_sha)
+
+        # Even a resume-only edit is rejected unless it matches the reviewed input exactly.
+        original = self.git("show", f"{workflow_commit}:{files[0]}").stdout.decode()
+        prepare_path.write_text(original.replace("${{ inputs.reuse_build_id }}", "${{ inputs.source_sha }}"), encoding="utf-8")
+        self.git("add", files[0])
+        self.git("commit", "-m", "change resume forwarding target")
+        resume_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "resume configuration"):
+            verify_freshness(self.candidate, resume_commit, self.root, approved_controller_sha=approved_sha)
+
+        with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
+            verify_freshness(self.candidate, workflow_commit, self.root, approved_controller_sha="c" * 40)
 
         (self.root / ".github/workflows/unrelated.yml").write_text("name: unrelated\n")
         self.git("add", ".github/workflows/unrelated.yml")
         self.git("commit", "-m", "change unrelated workflow")
         with self.assertRaisesRegex(ValueError, "application or release-control"):
-            verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root)
+            verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                             approved_controller_sha=approved_sha)
 
 
 if __name__ == "__main__":
