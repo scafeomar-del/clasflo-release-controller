@@ -32,6 +32,14 @@ def run(args, *, capture=True, timeout=900, env=None):
     return result.stdout if capture else ""
 
 
+def read_exact_build_record(build_id, *, project, region, source_sha, archive_sha256):
+    """Read only the manifest-named build using the existing builds.get permission."""
+    record = json.loads(run(["gcloud", "builds", "describe", build_id,
+                             "--project", project, "--region", region, "--format=json"]))
+    return select_build_record([record], build_id=build_id, source_sha=source_sha,
+                               source_archive_sha256=archive_sha256)
+
+
 def verify_production_candidate_only():
     """Revalidate a production manifest and image without deploying or routing."""
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
@@ -119,12 +127,10 @@ def verify_production_candidate_only():
         archive_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
         if archive_hash != manifest["source_archive_sha256"]:
             raise SystemExit("source archive no longer matches the production candidate manifest")
-        builds = json.loads(run(["gcloud", "builds", "list", "--project", project,
-                                 "--region", region, "--limit", "100", "--format=json"]))
         try:
-            build = select_build_record(
-                builds, build_id=manifest["build_id"], source_sha=source_sha,
-                source_archive_sha256=archive_hash)
+            build = read_exact_build_record(
+                manifest["build_id"], project=project, region=region,
+                source_sha=source_sha, archive_sha256=archive_hash)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         resolved_source_uri = verify_build_record(

@@ -1083,6 +1083,27 @@ on:
                                 source_archive_sha256=ARCHIVE_SHA,
                                 source_uri=SOURCE_URI)
 
+    def test_production_build_lookup_describes_only_manifest_build_id(self):
+        record = {"id": BUILD_ID, "status": "SUCCESS", "substitutions": {
+            "_SOURCE_SHA": SOURCE_SHA,
+            "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+            "_IMAGE_TAG": "candidate-1",
+        }}
+        with patch.object(promote_release, "run", return_value=json.dumps(record)) as mocked:
+            selected = promote_release.read_exact_build_record(
+                BUILD_ID, project="clasflo-production-20261128", region="us-east1",
+                source_sha=SOURCE_SHA, archive_sha256=ARCHIVE_SHA)
+        self.assertEqual(selected, record)
+        self.assertEqual(mocked.call_args.args[0], [
+            "gcloud", "builds", "describe", BUILD_ID,
+            "--project", "clasflo-production-20261128", "--region", "us-east1", "--format=json"])
+        with patch.object(promote_release, "run", return_value=json.dumps(
+                {**record, "substitutions": {**record["substitutions"], "_SOURCE_SHA": "0" * 40}})):
+            with self.assertRaisesRegex(ValueError, "exactly one matching submitted build"):
+                promote_release.read_exact_build_record(
+                    BUILD_ID, project="clasflo-production-20261128", region="us-east1",
+                    source_sha=SOURCE_SHA, archive_sha256=ARCHIVE_SHA)
+
     def test_build_selection_requires_exactly_one_source_hash_match(self):
         rows = [{"id": BUILD_ID, "substitutions": {
             "_SOURCE_SHA": SOURCE_SHA,
