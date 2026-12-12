@@ -1328,6 +1328,58 @@ def validate_production_candidate_workflow_pins(
     elif release_pins != [prepare_refs[0]]:
         raise ValueError("production controller pin transition is not authorized")
 
+
+def validate_github_only_production_workflow_pins(
+        manifest, prepare_workflow, promotion_caller, *, promotion_sha,
+        repository_id, owner_id, actor_id):
+    """Bind a production candidate to a separate push-only merge-approval caller."""
+    if not SHA_RE.fullmatch(promotion_sha or ""):
+        raise ValueError("production promotion controller SHA is invalid")
+    prepare_refs = re.findall(
+        r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
+        prepare_workflow)
+    prepare_inputs = re.findall(
+        r"^\s+controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+    promotion_inputs = re.findall(
+        r"^\s+promotion_controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
+    caller_refs = re.findall(
+        r"clasflo-release-controller/\.github/workflows/promote-production\.yml@([0-9a-f]{40})",
+        promotion_caller)
+    if (len(prepare_refs) != 1 or prepare_inputs != prepare_refs
+            or manifest.get("controller_sha") != prepare_refs[0]):
+        raise ValueError("production preparation workflow does not match the manifest preparation controller")
+    if (promotion_inputs != [promotion_sha] or caller_refs != [promotion_sha]
+            or manifest.get("promotion_controller_sha") != promotion_sha):
+        raise ValueError("production promotion workflow does not match the manifest promotion controller")
+    if not re.search(r"^\s+candidate_environment: production\s*$", prepare_workflow, re.MULTILINE):
+        raise ValueError("production preparation workflow is not using the production candidate namespace")
+    if not re.search(r"(?ms)^on:\s*\n\s+push:\s*\n\s+branches:\s*\[main\]", promotion_caller):
+        raise ValueError("GitHub-only production approval caller must be main-push-only")
+    if ".release/production-candidates/*.json" not in promotion_caller:
+        raise ValueError("production approval caller is not restricted to candidate manifests")
+    if any(path in promotion_caller for path in (".release/candidates/", ".release/recoveries/")):
+        raise ValueError("production approval caller references isolated candidate paths")
+    if (f"allowed_repository_id: '{repository_id}'" not in promotion_caller
+            or f"allowed_owner_id: '{owner_id}'" not in promotion_caller
+            or f"allowed_actor_id: '{actor_id}'" not in promotion_caller):
+        raise ValueError("production approval caller identity inputs do not match the reviewed policy")
+    if (f"repository_id == '{repository_id}'" not in promotion_caller
+            or f"repository_owner_id == '{owner_id}'" not in promotion_caller
+            or f"actor_id == '{actor_id}'" not in promotion_caller):
+        raise ValueError("production approval caller is missing its repository, owner, or actor guard")
+    if re.search(r"(?m)^\s+(pull_request|workflow_dispatch|repository_dispatch):", promotion_caller):
+        raise ValueError("production approval caller must be triggered only by a main push")
+    if not re.search(r"(?m)^\s+contents: read\s*$", promotion_caller):
+        raise ValueError("production approval caller contents permission must be read-only")
+    if re.search(r"(?m)^\s+(contents|pull-requests|actions): write\s*$", promotion_caller):
+        raise ValueError("production approval caller requests unnecessary write permission")
+    if ("emergency_stop:" not in promotion_caller
+            or "vars.CLASFLO_PRODUCTION_EMERGENCY_STOP" not in promotion_caller):
+        raise ValueError("production approval caller is missing the separate fail-closed emergency stop")
+    if "pull-requests: read" not in promotion_caller or "id-token: write" not in promotion_caller:
+        raise ValueError("production approval caller permissions are incomplete")
+    return True
+
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
     """Accept only the named human's merge of the exact, fresh candidate commit."""
     if not isinstance(pr, dict) or not pr.get("merged_at"):

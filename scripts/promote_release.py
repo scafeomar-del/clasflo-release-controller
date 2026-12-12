@@ -23,7 +23,8 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
                                has_preconfigured_service_invoker, find_resumable_candidate_url,
                                validate_health_probe_token,
-                               validate_production_candidate_workflow_pins)
+                               validate_production_candidate_workflow_pins,
+                               validate_github_only_production_workflow_pins)
 
 
 def run(args, *, capture=True, timeout=900, env=None):
@@ -94,12 +95,22 @@ def verify_production_candidate_only():
             manifest, preparation_shas=prep_shas,
             approved_promotion_shas=[manifest["promotion_controller_sha"], controller_sha])
         prepare_workflow = run(["git", "show", f"{current_main_sha}:.github/workflows/prepare-production-release-candidate.yml"])
-        release_workflow = run(["git", "show", f"{current_main_sha}:.github/workflows/clasflo-cloud-run-release.yml"])
-        validate_production_candidate_workflow_pins(
-            manifest, prepare_workflow, release_workflow,
-            candidate_source_sha=source_sha,
-            candidate_manifest_commit_sha=commit,
-            executing_controller_sha=controller_sha)
+        if os.environ.get("GITHUB_ONLY_PRODUCTION", "false").lower() == "true":
+            promotion_workflow = run([
+                "git", "show", f"{current_main_sha}:.github/workflows/promote-production-release.yml"])
+            validate_github_only_production_workflow_pins(
+                manifest, prepare_workflow, promotion_workflow,
+                promotion_sha=controller_sha,
+                repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
+                owner_id=os.environ["EXPECTED_OWNER_ID"],
+                actor_id=os.environ["ALLOWED_ACTOR_ID"])
+        else:
+            release_workflow = run(["git", "show", f"{current_main_sha}:.github/workflows/clasflo-cloud-run-release.yml"])
+            validate_production_candidate_workflow_pins(
+                manifest, prepare_workflow, release_workflow,
+                candidate_source_sha=source_sha,
+                candidate_manifest_commit_sha=commit,
+                executing_controller_sha=controller_sha)
         reverify_manifest_schema(
             manifest, repo_root=".", github_token=os.environ.get("GH_TOKEN"),
             repo_full_name=repo_name,
@@ -159,6 +170,9 @@ def verify_production_candidate_only():
     if output:
         with open(output, "a", encoding="utf-8") as stream:
             stream.write(f"image={image}\n")
+            stream.write(f"source_sha={source_sha}\n")
+            stream.write(f"manifest_commit_sha={commit}\n")
+            stream.write("candidate_verified=true\n")
     print(f"PRODUCTION CANDIDATE VERIFIED: source={source_sha}; immutable digest and SLSA provenance passed")
 
 

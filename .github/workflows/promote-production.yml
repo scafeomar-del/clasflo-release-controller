@@ -1,0 +1,154 @@
+name: Promote production candidate after personal merge approval
+
+on:
+  workflow_call:
+    inputs:
+      controller_sha: { type: string, required: true }
+      preparation_controller_shas_json: { type: string, required: true }
+      schema_baseline_sha: { type: string, required: true }
+      emergency_stop: { type: string, required: true }
+      neg_name: { type: string, required: true }
+      allowed_repository_id: { type: string, required: true }
+      allowed_owner_id: { type: string, required: true }
+      allowed_actor_id: { type: string, required: true }
+    secrets:
+      picker_api_key: { required: true }
+
+concurrency:
+  group: clasflo-production-single-approval
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository_id == '1222379658' &&
+      github.repository_owner_id == '279347726' &&
+      github.actor_id == '279347726' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    environment: clasflo-production
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Checkout the exact candidate merge commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fail closed on emergency stop or identity drift
+        env:
+          EMERGENCY_STOP: ${{ inputs.emergency_stop }}
+          SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          NEG_NAME: ${{ inputs.neg_name }}
+          ALLOWED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          ALLOWED_OWNER_ID: ${{ inputs.allowed_owner_id }}
+          ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
+        run: |
+          set -euo pipefail
+          [[ "$EMERGENCY_STOP" == "false" ]] || { echo "Production emergency stop is active or unset"; exit 1; }
+          [[ "$SCHEMA_BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$NEG_NAME" == "clasflo-prod-run-neg" ]]
+          [[ "$ALLOWED_REPOSITORY_ID" == "1222379658" ]]
+          [[ "$ALLOWED_OWNER_ID" == "279347726" ]]
+          [[ "$ALLOWED_ACTOR_ID" == "279347726" ]]
+      - name: Verify immutable reusable workflow OIDC claims
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.controller_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_CONTROLLER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fgithub.com%2F$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          TOKEN="$TOKEN" python3 - <<'PY'
+          import base64, json, os, sys
+          token = os.environ["TOKEN"].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+          expected = {
+              "repository_id": "1222379658",
+              "repository_owner_id": "279347726",
+              "actor_id": "279347726",
+              "ref": "refs/heads/main",
+              "event_name": "push",
+              "job_workflow_sha": os.environ["EXPECTED_CONTROLLER_SHA"],
+          }
+          expected_ref = (
+              "scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@"
+              + expected["job_workflow_sha"])
+          if claims.get("job_workflow_ref") != expected_ref:
+              sys.exit("OIDC token does not name the pinned production controller")
+          for name, value in expected.items():
+              if str(claims.get(name, "")) != value:
+                  sys.exit("OIDC token claim mismatch: " + name)
+          if claims.get("workflow_ref") != (
+                  "scafeomar-del/ClasFlo/.github/workflows/promote-production-release.yml@refs/heads/main"):
+              sys.exit("OIDC token caller workflow reference mismatch")
+          if claims.get("environment") != "clasflo-production":
+              sys.exit("OIDC token environment mismatch")
+          PY
+      - name: Checkout the exact pinned release controller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: scafeomar-del/clasflo-release-controller
+          ref: ${{ inputs.controller_sha }}
+          path: controller
+          persist-credentials: false
+      - name: Authenticate with the existing restricted production identity
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: projects/290006154440/locations/global/workloadIdentityPools/clasflo-github/providers/clasflo-release
+          service_account: clasflo-github-release@clasflo-production-20261128.iam.gserviceaccount.com
+          project_id: clasflo-production-20261128
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - id: verify
+        name: Verify personal merge, exact candidate, schema, digest, provenance, and freshness
+        working-directory: source
+        env:
+          CANDIDATE_ENVIRONMENT: production
+          GITHUB_ONLY_PRODUCTION: 'true'
+          VERIFY_ONLY: 'true'
+          EXPECTED_CANDIDATE_SOURCE_SHA: ${{ github.event.before }}
+          EXPECTED_CANDIDATE_MANIFEST_COMMIT_SHA: ${{ github.sha }}
+          GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          ALLOWED_ACTOR_ID: '279347726'
+          EXPECTED_REPOSITORY_ID: '1222379658'
+          EXPECTED_OWNER_ID: '279347726'
+          PREPARATION_CONTROLLER_SHAS_JSON: ${{ inputs.preparation_controller_shas_json }}
+          CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          CLOUD_PROJECT: clasflo-production-20261128
+          CLOUD_PROJECT_NUMBER: '290006154440'
+          CLOUD_REGION: us-east1
+          ARTIFACT_REPOSITORY: clasflo-production
+          SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          GITHUB_SHA: ${{ github.sha }}
+          CONTROLLER_DIR: ../controller
+        run: python3 ../controller/scripts/promote_release.py
+      - name: Deploy the verified immutable digest with the existing health and rollback checks
+        working-directory: source
+        env:
+          APPROVAL_MODE: verified-human-candidate-merge
+          CANDIDATE_APPROVAL_VERIFIED: ${{ steps.verify.outputs.candidate_verified }}
+          CANDIDATE_SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
+          CANDIDATE_MANIFEST_COMMIT_SHA: ${{ steps.verify.outputs.manifest_commit_sha }}
+          CANDIDATE_IMAGE: ${{ steps.verify.outputs.image }}
+          EMERGENCY_STOP: ${{ inputs.emergency_stop }}
+          RELEASE_ENABLED: 'false'
+          CONFIRM_CUTOVER: 'false'
+          APPROVED_SHA: ''
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: refs/heads/main
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          CLASFLO_NEG_NAME: ${{ inputs.neg_name }}
+          CLASFLO_GOOGLE_PICKER_API_KEY: ${{ secrets.picker_api_key }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/cloud_run_release.py release
