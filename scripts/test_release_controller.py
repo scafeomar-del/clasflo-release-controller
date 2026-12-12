@@ -1459,13 +1459,17 @@ on:
         workflow_path = self.root / ".github/workflows/clasflo-cloud-run-release.yml"
         workflow_path.parent.mkdir(parents=True, exist_ok=True)
 
-        def workflow(controller_sha, *, fetch_depth=False):
+        def workflow(controller_sha, *, fetch_depth=False, secret_picker=False):
             depth = "          fetch-depth: 0\n" if fetch_depth else ""
+            picker_namespace = "secrets" if secret_picker else "vars"
             return (
                 "name: Production release\njobs:\n  deploy:\n    steps:\n"
                 "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
                 "        with:\n          persist-credentials: false\n"
                 + depth +
+                "        env:\n"
+                f"          CLASFLO_GOOGLE_PICKER_API_KEY: ${{{{ {picker_namespace}.CLASFLO_GOOGLE_PICKER_API_KEY }}}}\n"
+                f"          PICKER_API_KEY: ${{{{ {picker_namespace}.CLASFLO_GOOGLE_PICKER_API_KEY }}}}\n"
                 "      - name: Check out pinned production release controller\n"
                 "        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
                 "        with:\n          repository: scafeomar-del/clasflo-release-controller\n"
@@ -1487,7 +1491,7 @@ on:
         self.git("commit", "-m", "approved candidate manifest")
         manifest_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
 
-        workflow_path.write_text(workflow(current_controller, fetch_depth=True), encoding="utf-8")
+        workflow_path.write_text(workflow(current_controller, fetch_depth=True, secret_picker=True), encoding="utf-8")
         self.git("add", str(workflow_path.relative_to(self.root)))
         self.git("commit", "-m", "reviewed production checkout history correction")
         approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
@@ -1500,8 +1504,23 @@ on:
                 candidate_manifest_commit_sha=manifest_commit,
                 current_controller_sha=current_controller)
 
+            self.git("reset", "--hard", approved)
+            mixed_secret_refs = workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
+                "${{ secrets.CLASFLO_GOOGLE_PICKER_API_KEY }}",
+                "${{ vars.CLASFLO_GOOGLE_PICKER_API_KEY }}", 1)
+            workflow_path.write_text(mixed_secret_refs, encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "leave one Picker key reference in a variable")
+            with self.assertRaisesRegex(ValueError, "Picker key secret migration"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
             workflow_path.write_text(
-                workflow(current_controller, fetch_depth=True).replace(
+                workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
                     "          fetch-depth: 0", "          fetch-depth: 1"), encoding="utf-8")
             self.git("add", str(workflow_path.relative_to(self.root)))
             self.git("commit", "-m", "wrong checkout depth")
@@ -1514,7 +1533,7 @@ on:
 
             self.git("reset", "--hard", approved)
             workflow_path.write_text(
-                workflow(current_controller, fetch_depth=True).replace(
+                workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
                     "name: Production release", "name: Production release with unrelated behavior"),
                 encoding="utf-8")
             self.git("add", str(workflow_path.relative_to(self.root)))

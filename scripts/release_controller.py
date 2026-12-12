@@ -1449,6 +1449,12 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                     original, require_correction=False)
                 current = normalize_production_deploy_checkout_depth(
                     current, require_correction=True)
+                variable_ref = "${{ vars.CLASFLO_GOOGLE_PICKER_API_KEY }}"
+                secret_ref = "${{ secrets.CLASFLO_GOOGLE_PICKER_API_KEY }}"
+                if (original.count(variable_ref) != 2 or original.count(secret_ref) != 0
+                        or current.count(secret_ref) != 2 or current.count(variable_ref) != 0):
+                    raise ValueError("candidate is stale: Picker key secret migration differs from the exact reviewed configuration")
+                current = current.replace(secret_ref, variable_ref)
             else:
                 original, original_checkout_count = normalize_controller_checkout(
                     original, enforce_approved=False)
