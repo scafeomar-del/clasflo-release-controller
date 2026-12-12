@@ -218,7 +218,8 @@ on:
             "      - '.release/production-candidates/*.json'\n"
             "permissions:\n  contents: read\n  pull-requests: read\n  id-token: write\n"
             "jobs:\n  promote:\n"
-            "    if: github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
+            "    if: >-\n      vars.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' &&\n"
+            "      github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
             f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{promotion_sha}\n"
             "      allowed_repository_id: '1222379658'\n"
             "      allowed_owner_id: '279347726'\n"
@@ -231,6 +232,7 @@ on:
             caller.replace(promotion_sha, "c" * 40),
             caller.replace("production-candidates", "candidates"),
             caller.replace("actor_id == '279347726'", "actor_id == '999999999'"),
+            caller.replace("vars.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' &&\n", ""),
             caller + "\n  pull_request:\n",
         )
         for invalid in invalid_callers:
