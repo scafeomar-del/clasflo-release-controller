@@ -30,6 +30,15 @@ RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/clasflo-cloud-run-release.yml",
 }
 
+# One reviewed production handoff: the existing candidate and its original
+# manifest approval remain authoritative while the deployment checkout gains
+# complete Git history and the verifier pin advances to this reviewed code.
+PRODUCTION_CHECKOUT_HANDOFF = {
+    "source_sha": "c0ebda9c79bad7b038ca34bca6b30bd05db8ab73",
+    "manifest_commit_sha": "af33d042daf5d5a1745495f4f7063f7adf8941c4",
+    "previous_controller_sha": "1f3bb4c8333f495e5bed33c3893e5737c70b5a10",
+}
+
 HIGH_PREFIXES = ("supabase/", ".github/workflows/", "infra/", "terraform/")
 HIGH_NAMES = {
     "Dockerfile", "cloudbuild.clasflo-production.yaml", "next.config.js",
@@ -1265,7 +1274,10 @@ def validate_candidate_workflow_pins(manifest, prepare_workflow, promote_workflo
         raise ValueError("fixed promotion workflow is missing the Cloud project number input")
 
 
-def validate_production_candidate_workflow_pins(manifest, prepare_workflow, release_workflow):
+def validate_production_candidate_workflow_pins(
+        manifest, prepare_workflow, release_workflow, *,
+        candidate_source_sha=None, candidate_manifest_commit_sha=None,
+        executing_controller_sha=None):
     """Bind production candidates to production-only preparation and release callers."""
     prepare_refs = re.findall(
         r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
@@ -1280,8 +1292,19 @@ def validate_production_candidate_workflow_pins(manifest, prepare_workflow, rele
             or prepare_refs[0] != prepare_inputs[0]
             or manifest.get("controller_sha") != prepare_refs[0]):
         raise ValueError("production preparation workflow does not match the manifest controller")
-    if (promotion_inputs != [prepare_refs[0]] or release_pins != [prepare_refs[0]]
-            or manifest.get("promotion_controller_sha") != prepare_refs[0]):
+    handoff = (
+        candidate_source_sha == PRODUCTION_CHECKOUT_HANDOFF["source_sha"]
+        and candidate_manifest_commit_sha == PRODUCTION_CHECKOUT_HANDOFF["manifest_commit_sha"]
+        and manifest.get("promotion_controller_sha") == PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]
+        and promotion_inputs == [prepare_refs[0]]
+        and prepare_refs[0] == PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]
+        and isinstance(executing_controller_sha, str)
+        and SHA_RE.fullmatch(executing_controller_sha)
+        and release_pins == [executing_controller_sha]
+    )
+    if (promotion_inputs != [prepare_refs[0]]
+            or manifest.get("promotion_controller_sha") != prepare_refs[0]
+            or (release_pins != [prepare_refs[0]] and not handoff)):
         raise ValueError("production release workflow does not match the manifest promotion controller")
     if not re.search(r"^\s+candidate_environment: production\s*$", prepare_workflow, re.MULTILINE):
         raise ValueError("production preparation workflow is not using the production candidate namespace")
@@ -1299,6 +1322,11 @@ def validate_production_candidate_workflow_pins(manifest, prepare_workflow, rele
     if (".release/candidates/" in release_workflow
             or "promote-release-candidate.yml" in release_workflow):
         raise ValueError("production promotion workflow references the isolated candidate path")
+    if handoff:
+        if "fetch-depth: 0" not in release_workflow:
+            raise ValueError("production deployment checkout does not fetch complete Git history")
+    elif release_pins != [prepare_refs[0]]:
+        raise ValueError("production controller pin transition is not authorized")
 
 def verify_human_authorization(pr, *, allowed_actor_id, commit_sha, source_sha):
     """Accept only the named human's merge of the exact, fresh candidate commit."""
@@ -1329,7 +1357,37 @@ def check_emergency_stop(value):
         raise ValueError("emergency stop is active; promotion is disabled")
 
 
-def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None):
+def normalize_production_deploy_checkout_depth(content, *, require_correction):
+    """Normalize only the reviewed deploy checkout depth addition."""
+    matches = list(re.finditer(
+        r"(?ms)^  deploy:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", content))
+    if len(matches) != 1:
+        raise ValueError("candidate is stale: production deploy job is missing or ambiguous")
+    match = matches[0]
+    job = match.group(0)
+    checkout = (
+        "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+        "        with:\n"
+        "          persist-credentials: false\n"
+    )
+    if job.count(checkout) != 1:
+        raise ValueError("candidate is stale: production application checkout is missing or ambiguous")
+    suffix = job.split(checkout, 1)[1]
+    correction = "          fetch-depth: 0\n"
+    depth_lines = re.findall(r"^\s*fetch-depth:\s*[^\n]*$", job, re.MULTILINE)
+    if require_correction:
+        if len(depth_lines) != 1 or not suffix.startswith(correction):
+            raise ValueError("candidate is stale: deploy checkout must add only fetch-depth: 0")
+        normalized_job = job.replace(checkout + correction, checkout, 1)
+    else:
+        if depth_lines:
+            raise ValueError("candidate is stale: source already contains an unexpected deploy fetch depth")
+        normalized_job = job
+    return content[:match.start()] + normalized_job + content[match.end():]
+
+
+def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None,
+                     candidate_manifest_commit_sha=None, current_controller_sha=None):
     if source_sha == main_first_parent_sha:
         return
     if repo_root is None or not SHA_RE.fullmatch(source_sha or "") or not SHA_RE.fullmatch(main_first_parent_sha or ""):
@@ -1349,9 +1407,17 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
     if not workflow_paths:
         return
 
-    # The sole workflow exception is the reviewed controller pin plus the exact,
-    # metadata-only resume input. Normalize those values, then require every
-    # remaining byte in the caller workflows to be identical to the candidate.
+    handoff = (
+        source_sha == PRODUCTION_CHECKOUT_HANDOFF["source_sha"]
+        and candidate_manifest_commit_sha == PRODUCTION_CHECKOUT_HANDOFF["manifest_commit_sha"]
+        and approved_controller_sha == PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]
+        and isinstance(current_controller_sha, str)
+        and SHA_RE.fullmatch(current_controller_sha)
+        and current_controller_sha != approved_controller_sha
+    )
+    # Normalize only approved controller pins, exact resume inputs, and for
+    # this one production candidate the deploy checkout's full-history line.
+    # Every other byte in changed workflow files must still match the source.
     for path in workflow_paths:
         original = run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
         current = run_git(repo_root, "show", f"{main_first_parent_sha}:{path}").stdout.decode()
@@ -1369,10 +1435,25 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                     normalized = (normalized[:match.start(2)] + "PIN" + normalized[match.end(2):])
                 return normalized, len(matches)
 
-            original, original_checkout_count = normalize_controller_checkout(
-                original, enforce_approved=False)
-            current, current_checkout_count = normalize_controller_checkout(
-                current, enforce_approved=True)
+            if handoff:
+                current_ref = re.findall(
+                    r"(?m)^[ \t]*repository: scafeomar-del/clasflo-release-controller[ \t]*\n"
+                    r"[ \t]*ref: ([0-9a-f]{40})[ \t]*$", current)
+                if current_ref != [current_controller_sha]:
+                    raise ValueError("candidate is stale: deployment controller ref is not the executing SHA")
+                original, original_checkout_count = normalize_controller_checkout(
+                    original, enforce_approved=False)
+                current, current_checkout_count = normalize_controller_checkout(
+                    current, enforce_approved=False)
+                original = normalize_production_deploy_checkout_depth(
+                    original, require_correction=False)
+                current = normalize_production_deploy_checkout_depth(
+                    current, require_correction=True)
+            else:
+                original, original_checkout_count = normalize_controller_checkout(
+                    original, enforce_approved=False)
+                current, current_checkout_count = normalize_controller_checkout(
+                    current, enforce_approved=True)
             if original_checkout_count != 1 or current_checkout_count != original_checkout_count:
                 raise ValueError("candidate is stale: production controller checkout pin changed unexpectedly")
         if path in {
@@ -1406,7 +1487,10 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                     match = re.match(pattern, line.rstrip("\n"))
                     if match:
                         sha = match.group(2)
-                        if enforce_approved and sha != approved_controller_sha:
+                        expected_sha = (current_controller_sha
+                                        if handoff and match.group(1).strip().startswith("CONTROLLER_SHA:")
+                                        else approved_controller_sha)
+                        if enforce_approved and sha != expected_sha:
                             raise ValueError("candidate is stale: controller pin does not match approved SHA")
                         newline = "\n" if line.endswith("\n") else ""
                         line = match.group(1) + "PIN" + "".join(match.groups()[2:]) + newline
