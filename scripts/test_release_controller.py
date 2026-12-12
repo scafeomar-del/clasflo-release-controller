@@ -35,6 +35,7 @@ from release_controller import (
     has_preconfigured_service_invoker,
     validate_candidate_workflow_pins,
     validate_production_candidate_workflow_pins,
+    validate_github_only_production_workflow_pins,
     verify_freshness,
     check_emergency_stop,
     restore_traffic,
@@ -202,6 +203,54 @@ on:
         with self.assertRaisesRegex(ValueError, "isolated candidate path"):
             validate_production_candidate_workflow_pins(
                 manifest, prepare, release + "\npath: .release/candidates/abc.json")
+
+    def test_github_only_promotion_pins_require_exact_controller_and_personal_main_merge(self):
+        preparation_sha = "a" * 40
+        promotion_sha = "b" * 40
+        manifest = {"controller_sha": preparation_sha,
+                    "promotion_controller_sha": promotion_sha}
+        prepare = (
+            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{preparation_sha}\n"
+            f"  controller_sha: {preparation_sha}\n  promotion_controller_sha: {promotion_sha}\n"
+            "  candidate_environment: production\n")
+        caller = (
+            "on:\n  push:\n    branches: [main]\n    paths:\n"
+            "      - '.release/production-candidates/*.json'\n"
+            "permissions:\n  contents: read\n  pull-requests: read\n  id-token: write\n"
+            "jobs:\n  promote:\n"
+            "    if: github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{promotion_sha}\n"
+            "      allowed_repository_id: '1222379658'\n"
+            "      allowed_owner_id: '279347726'\n"
+            "      allowed_actor_id: '279347726'\n"
+            "      emergency_stop: ${{ vars.CLASFLO_PRODUCTION_EMERGENCY_STOP }}\n")
+        self.assertTrue(validate_github_only_production_workflow_pins(
+            manifest, prepare, caller, promotion_sha=promotion_sha,
+            repository_id="1222379658", owner_id="279347726", actor_id="279347726"))
+        invalid_callers = (
+            caller.replace(promotion_sha, "c" * 40),
+            caller.replace("production-candidates", "candidates"),
+            caller.replace("actor_id == '279347726'", "actor_id == '999999999'"),
+            caller + "\n  pull_request:\n",
+        )
+        for invalid in invalid_callers:
+            with self.assertRaises(ValueError):
+                validate_github_only_production_workflow_pins(
+                    manifest, prepare, invalid, promotion_sha=promotion_sha,
+                    repository_id="1222379658", owner_id="279347726", actor_id="279347726")
+
+    def test_pinned_production_controller_verifies_merge_and_never_builds(self):
+        workflow = (Path(__file__).resolve().parents[1] /
+                    ".github/workflows/promote-production.yml").read_text(encoding="utf-8")
+        for required in ("github.repository_id == '1222379658'",
+                         "github.repository_owner_id == '279347726'",
+                         "github.actor_id == '279347726'",
+                         "github.event_name == 'push'", "job_workflow_sha", "job_workflow_ref",
+                         "promote_release.py", "candidate_verified",
+                         "CANDIDATE_IMAGE", "EMERGENCY_STOP", "environment: clasflo-production"):
+            self.assertIn(required, workflow)
+        self.assertNotIn("gcloud builds submit", workflow)
+        self.assertNotIn("workflow_dispatch:", workflow)
 
     def test_candidate_script_reports_sanitized_git_push_error(self):
         error = subprocess.CalledProcessError(
