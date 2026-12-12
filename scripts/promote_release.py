@@ -40,6 +40,12 @@ def verify_production_candidate_only():
     source_sha = os.environ.get("EXPECTED_CANDIDATE_SOURCE_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", source_sha) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise SystemExit("exact production candidate source and manifest merge SHAs are required")
+    controller_sha = os.environ.get("CONTROLLER_SHA", "")
+    controller_root = pathlib.Path(__file__).resolve().parent.parent
+    actual_controller_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=controller_root, text=True, timeout=30).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", controller_sha) or controller_sha != actual_controller_sha:
+        raise SystemExit("production workflow controller pin does not match the executing controller revision")
     try:
         run(["git", "merge-base", "--is-ancestor", commit, current_main_sha])
     except subprocess.CalledProcessError as exc:
@@ -63,7 +69,9 @@ def verify_production_candidate_only():
             pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
             commit_sha=commit, source_sha=candidate_parent)
         verify_freshness(manifest["source_sha"], current_main_sha, repo_root=".",
-                         approved_controller_sha=manifest["promotion_controller_sha"])
+                         approved_controller_sha=manifest["promotion_controller_sha"],
+                         candidate_manifest_commit_sha=commit,
+                         current_controller_sha=controller_sha)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if manifest["source_sha"] != source_sha:
@@ -72,14 +80,18 @@ def verify_production_candidate_only():
     if hashlib.sha256(current_manifest.encode("utf-8")).hexdigest() != hashlib.sha256(
             run(["git", "show", f"{commit}:{manifest_path}"]).encode("utf-8")).hexdigest():
         raise SystemExit("approved production manifest changed after its human approval")
-    controller_sha = os.environ["CONTROLLER_SHA"]
     try:
         prep_shas = json.loads(os.environ["PREPARATION_CONTROLLER_SHAS_JSON"])
         verify_manifest_controller_pins(
-            manifest, preparation_shas=prep_shas, promotion_sha=controller_sha)
-        prepare_workflow = run(["git", "show", f"{commit}:.github/workflows/prepare-production-release-candidate.yml"])
-        release_workflow = run(["git", "show", f"{commit}:.github/workflows/clasflo-cloud-run-release.yml"])
-        validate_production_candidate_workflow_pins(manifest, prepare_workflow, release_workflow)
+            manifest, preparation_shas=prep_shas,
+            approved_promotion_shas=[manifest["promotion_controller_sha"], controller_sha])
+        prepare_workflow = run(["git", "show", f"{current_main_sha}:.github/workflows/prepare-production-release-candidate.yml"])
+        release_workflow = run(["git", "show", f"{current_main_sha}:.github/workflows/clasflo-cloud-run-release.yml"])
+        validate_production_candidate_workflow_pins(
+            manifest, prepare_workflow, release_workflow,
+            candidate_source_sha=source_sha,
+            candidate_manifest_commit_sha=commit,
+            executing_controller_sha=controller_sha)
         reverify_manifest_schema(
             manifest, repo_root=".", github_token=os.environ.get("GH_TOKEN"),
             repo_full_name=repo_name,

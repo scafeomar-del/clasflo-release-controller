@@ -1431,6 +1431,133 @@ on:
             verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
                              approved_controller_sha=approved_sha)
 
+    def test_production_freshness_allows_only_exact_reviewed_checkout_handoff(self):
+        source = "a" * 40
+        previous_controller = "b" * 40
+        current_controller = "c" * 40
+        workflow_path = self.root / ".github/workflows/clasflo-cloud-run-release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def workflow(controller_sha, *, fetch_depth=False):
+            depth = "          fetch-depth: 0\n" if fetch_depth else ""
+            return (
+                "name: Production release\njobs:\n  deploy:\n    steps:\n"
+                "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                "        with:\n          persist-credentials: false\n"
+                + depth +
+                "      - name: Check out pinned production release controller\n"
+                "        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                "        with:\n          repository: scafeomar-del/clasflo-release-controller\n"
+                f"          ref: {controller_sha}\n          path: release-controller\n"
+                "        env:\n"
+                f"          CONTROLLER_SHA: {controller_sha}\n"
+                f"          PREPARATION_CONTROLLER_SHAS_JSON: '[\"{previous_controller}\"]'\n"
+            )
+
+        workflow_path.write_text(workflow(previous_controller), encoding="utf-8")
+        self.git("add", str(workflow_path.relative_to(self.root)))
+        self.git("commit", "-m", "production release workflow source")
+        source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        metadata_path = self.root / ".release/production-candidates" / f"{source}.json"
+        metadata_path.parent.mkdir(parents=True)
+        metadata_path.write_text("{}\n", encoding="utf-8")
+        self.git("add", str(metadata_path.relative_to(self.root)))
+        self.git("commit", "-m", "approved candidate manifest")
+        manifest_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        workflow_path.write_text(workflow(current_controller, fetch_depth=True), encoding="utf-8")
+        self.git("add", str(workflow_path.relative_to(self.root)))
+        self.git("commit", "-m", "reviewed production checkout history correction")
+        approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        policy = {"source_sha": source, "manifest_commit_sha": manifest_commit,
+                  "previous_controller_sha": previous_controller}
+        with patch("release_controller.PRODUCTION_CHECKOUT_HANDOFF", policy):
+            verify_freshness(
+                source, approved, self.root,
+                approved_controller_sha=previous_controller,
+                candidate_manifest_commit_sha=manifest_commit,
+                current_controller_sha=current_controller)
+
+            workflow_path.write_text(
+                workflow(current_controller, fetch_depth=True).replace(
+                    "          fetch-depth: 0", "          fetch-depth: 1"), encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "wrong checkout depth")
+            with self.assertRaisesRegex(ValueError, "fetch-depth: 0"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            workflow_path.write_text(
+                workflow(current_controller, fetch_depth=True).replace(
+                    "name: Production release", "name: Production release with unrelated behavior"),
+                encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "unrelated workflow change")
+            with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            (self.root / "README.md").write_text("application change\n", encoding="utf-8")
+            self.git("add", "README.md")
+            self.git("commit", "-m", "unrelated application change")
+            with self.assertRaisesRegex(ValueError, "application or release-control"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            with self.assertRaisesRegex(ValueError, "executing SHA"):
+                verify_freshness(
+                    source, approved, self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha="d" * 40)
+
+    def test_production_workflow_pin_handoff_is_candidate_and_controller_bound(self):
+        previous = "b" * 40
+        current = "c" * 40
+        source = "a" * 40
+        manifest_commit = "d" * 40
+        manifest = {"controller_sha": previous, "promotion_controller_sha": previous}
+        prepare = (
+            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{previous}\n"
+            f"  controller_sha: {previous}\n  promotion_controller_sha: {previous}\n"
+            "  candidate_environment: production\n")
+        release = (
+            "on:\n  workflow_dispatch:\n    inputs:\n      mode:\n      confirm_cutover:\n"
+            f"  CONTROLLER_SHA: {current}\n"
+            f"  repository: scafeomar-del/clasflo-release-controller\n  ref: {current}\n"
+            "  candidate_source_sha: source\n  candidate_manifest_commit_sha: merge\n"
+            "  environment: clasflo-production\n  CLASFLO_RELEASE_ENABLED: true\n"
+            "  VERIFY_ONLY: 'true'\n  promote_release.py\n  fetch-depth: 0\n")
+        policy = {"source_sha": source, "manifest_commit_sha": manifest_commit,
+                  "previous_controller_sha": previous}
+        with patch("release_controller.PRODUCTION_CHECKOUT_HANDOFF", policy):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, release, candidate_source_sha=source,
+                candidate_manifest_commit_sha=manifest_commit,
+                executing_controller_sha=current)
+            with self.assertRaisesRegex(ValueError, "production release workflow"):
+                validate_production_candidate_workflow_pins(
+                    manifest, prepare, release.replace(current, "e" * 40),
+                    candidate_source_sha=source, candidate_manifest_commit_sha=manifest_commit,
+                    executing_controller_sha=current)
+            with self.assertRaisesRegex(ValueError, "production release workflow"):
+                validate_production_candidate_workflow_pins(
+                    manifest, prepare, release, candidate_source_sha="f" * 40,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    executing_controller_sha=current)
+
     def test_freshness_allows_only_exact_production_build_resume_configuration(self):
         path = ".github/workflows/prepare-production-release-candidate.yml"
         approved_sha = "a" * 40
