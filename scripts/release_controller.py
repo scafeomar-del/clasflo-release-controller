@@ -1367,6 +1367,10 @@ def validate_github_only_production_workflow_pins(
             or f"repository_owner_id == '{owner_id}'" not in promotion_caller
             or f"actor_id == '{actor_id}'" not in promotion_caller):
         raise ValueError("production approval caller is missing its repository, owner, or actor guard")
+    if not re.search(
+            r"(?ms)^  promote:\s*\n    if:\s*>-\s*\n      vars\.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' &&",
+            promotion_caller):
+        raise ValueError("production approval caller is missing the default-off activation gate")
     if re.search(r"(?m)^\s+(pull_request|workflow_dispatch|repository_dispatch):", promotion_caller):
         raise ValueError("production approval caller must be triggered only by a main push")
     if not re.search(r"(?m)^\s+contents: read\s*$", promotion_caller):
