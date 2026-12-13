@@ -112,7 +112,6 @@ jobs:
           CANDIDATE_ENVIRONMENT: production
           GITHUB_ONLY_PRODUCTION: 'true'
           VERIFY_ONLY: 'true'
-          EXPECTED_CANDIDATE_SOURCE_SHA: ${{ github.event.before }}
           EXPECTED_CANDIDATE_MANIFEST_COMMIT_SHA: ${{ github.sha }}
           GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -136,6 +135,8 @@ jobs:
           CANDIDATE_APPROVAL_VERIFIED: ${{ steps.verify.outputs.candidate_verified }}
           CANDIDATE_SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
           CANDIDATE_MANIFEST_COMMIT_SHA: ${{ steps.verify.outputs.manifest_commit_sha }}
+          CANDIDATE_RECOVERY_COMMIT_SHA: ${{ steps.verify.outputs.recovery_commit_sha }}
+          CANDIDATE_RECOVERY_APPROVAL_VERIFIED: ${{ steps.verify.outputs.recovery_approval_verified }}
           CANDIDATE_IMAGE: ${{ steps.verify.outputs.image }}
           EMERGENCY_STOP: ${{ inputs.emergency_stop }}
           RELEASE_ENABLED: 'false'

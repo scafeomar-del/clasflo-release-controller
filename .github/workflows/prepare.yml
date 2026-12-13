@@ -266,4 +266,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN_CONTEXT_REPOSITORY: ${{ github.repository }}
           CANDIDATE_ENVIRONMENT: ${{ inputs.candidate_environment }}
+          ALLOWED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
+          ALLOWED_OWNER_ID: ${{ inputs.allowed_owner_id }}
+          ALLOWED_ACTOR_ID: ${{ inputs.allowed_actor_id }}
         run: python3 controller/scripts/create_candidate_pr.py

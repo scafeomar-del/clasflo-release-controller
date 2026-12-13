@@ -29,6 +29,7 @@ RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/prepare-release-candidate.yml",
     ".github/workflows/promote-release-candidate.yml",
     ".github/workflows/prepare-production-release-candidate.yml",
+    ".github/workflows/promote-production-release.yml",
     ".github/workflows/clasflo-cloud-run-release.yml",
 }
 
@@ -1057,6 +1058,111 @@ def validate_recovery_pr_paths(paths, source_sha):
     return expected
 
 
+def validate_production_recovery_pr_paths(paths, source_sha):
+    """Require production recovery approval to contain only its exact metadata record."""
+    if not SHA_RE.fullmatch(source_sha or ""):
+        raise ValueError("production recovery source SHA is invalid")
+    expected = f".release/production-recoveries/{source_sha}.json"
+    if paths != [expected]:
+        raise ValueError("production recovery PR must contain only the exact recovery metadata record")
+    return expected
+
+
+def validate_production_recovery_manifest(recovery, manifest, *, candidate_commit,
+                                          candidate_manifest_sha256, candidate_pr):
+    """Bind a fresh personal recovery merge to the exact previously approved production candidate."""
+    required = {
+        "format", "candidate_manifest_commit", "candidate_manifest_path",
+        "candidate_manifest_sha256", "candidate_pr_number", "candidate_pr_merged_at",
+        "source_sha", "build_id", "image_digest", "schema_baseline_sha",
+        "controller_sha", "promotion_controller_sha",
+    }
+    if not isinstance(recovery, dict) or set(recovery) != required:
+        raise ValueError("production recovery record has missing or unexpected fields")
+    source_sha = manifest.get("source_sha")
+    expected = {
+        "format": "clasflo-production-recovery/v1",
+        "candidate_manifest_commit": candidate_commit,
+        "candidate_manifest_path": f".release/production-candidates/{source_sha}.json",
+        "candidate_manifest_sha256": candidate_manifest_sha256,
+        "candidate_pr_number": candidate_pr.get("number"),
+        "candidate_pr_merged_at": candidate_pr.get("merged_at"),
+        "source_sha": source_sha,
+        "build_id": manifest.get("build_id"),
+        "image_digest": manifest.get("image_digest"),
+        "schema_baseline_sha": manifest.get("schema_baseline_sha"),
+        "controller_sha": manifest.get("controller_sha"),
+        "promotion_controller_sha": manifest.get("promotion_controller_sha"),
+    }
+    if not SHA_RE.fullmatch(candidate_commit or ""):
+        raise ValueError("original production candidate merge SHA is invalid")
+    if not HEX_RE.fullmatch(candidate_manifest_sha256 or ""):
+        raise ValueError("original production candidate manifest hash is invalid")
+    if any(recovery.get(key) != value for key, value in expected.items()):
+        raise ValueError("production recovery record differs from the original human-approved candidate")
+    if not isinstance(candidate_pr.get("number"), int) or not candidate_pr.get("merged_at"):
+        raise ValueError("original production candidate approval record is invalid")
+    return recovery
+
+
+def verify_production_recovery_freshness(source_sha, original_base_sha, recovery_base_sha,
+                                         repo_root, *, original_controller_sha,
+                                         current_controller_sha):
+    """Permit only the original candidate record and narrowly reviewed workflow pin/trigger updates."""
+    verify_commit_range(original_base_sha, recovery_base_sha, repo_root)
+    verify_freshness(source_sha, original_base_sha, repo_root,
+                     approved_controller_sha=original_controller_sha)
+    changed = run_git(repo_root, "diff", "--name-only", original_base_sha,
+                      recovery_base_sha).stdout.decode().splitlines()
+    for path in changed:
+        if (path.startswith(".release/production-candidates/") and path.endswith(".json")):
+            continue
+        if path == ".github/workflows/prepare-production-release-candidate.yml":
+            original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()
+            current = run_git(repo_root, "show", f"{recovery_base_sha}:{path}").stdout.decode()
+            original_pins = re.sub(r"(?m)^(\s+promotion_controller_sha: )[0-9a-f]{40}$", r"\1PIN", original)
+            current_pins = re.sub(r"(?m)^(\s+promotion_controller_sha: )[0-9a-f]{40}$", r"\1PIN", current)
+            if original_pins != current_pins:
+                raise ValueError("production recovery changes exceeded the exact preparation promoter pin update")
+            continue
+        if path == ".github/workflows/promote-production-release.yml":
+            original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()
+            current = run_git(repo_root, "show", f"{recovery_base_sha}:{path}").stdout.decode()
+            patterns = (
+                r"(?m)^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/promote-production\.yml@)[0-9a-f]{40}$",
+                r"(?m)^(\s*controller_sha: )[0-9a-f]{40}$",
+            )
+            def normalize(value, expected, allow_recovery_trigger=False):
+                result = value
+                for pattern in patterns:
+                    matches = list(re.finditer(pattern, result))
+                    if len(matches) != 1:
+                        raise ValueError("production recovery workflow pin set is incomplete")
+                    match = matches[0]
+                    pin = re.search(r"[0-9a-f]{40}$", match.group(0)).group(0)
+                    if pin != expected:
+                        raise ValueError("production recovery workflow pin differs from the approved controller SHA")
+                    result = result[:match.start()] + match.group(0).replace(pin, "PIN") + result[match.end():]
+                if allow_recovery_trigger:
+                    old_group = "  group: clasflo-production-single-approval\n"
+                    new_group = "  group: clasflo-production-single-approval-caller\n"
+                    if result.count(new_group) != 1:
+                        raise ValueError("production recovery caller is missing its distinct, non-deploying concurrency group")
+                    result = result.replace(new_group, old_group)
+                    recovery_path = "      - '.release/production-recoveries/*.json'\n"
+                    if result.count(recovery_path) != 1:
+                        raise ValueError("production recovery caller is missing its single recovery metadata trigger")
+                    result = result.replace(recovery_path, "")
+                return result
+            if normalize(original, original_controller_sha) != normalize(
+                    current, current_controller_sha, allow_recovery_trigger=True):
+                raise ValueError("production recovery caller changed beyond reviewed pins and recovery trigger")
+            continue
+        raise ValueError("production candidate is stale: unrelated main changes followed its approval")
+    run_git(repo_root, "merge-base", "--is-ancestor", source_sha, recovery_base_sha)
+    return changed
+
+
 def validate_recovery_manifest(recovery, manifest, *, candidate_commit,
                                candidate_manifest_sha256, candidate_pr):
     """Bind the second human approval to the exact previously approved candidate."""
@@ -1384,8 +1490,9 @@ def validate_github_only_production_workflow_pins(
         raise ValueError("production preparation workflow is not using the production candidate namespace")
     if not re.search(r"(?ms)^on:\s*\n\s+push:\s*\n\s+branches:\s*\[main\]", promotion_caller):
         raise ValueError("GitHub-only production approval caller must be main-push-only")
-    if ".release/production-candidates/*.json" not in promotion_caller:
-        raise ValueError("production approval caller is not restricted to candidate manifests")
+    if (".release/production-candidates/*.json" not in promotion_caller
+            or ".release/production-recoveries/*.json" not in promotion_caller):
+        raise ValueError("production approval caller is not restricted to candidate and recovery metadata")
     if any(path in promotion_caller for path in (".release/candidates/", ".release/recoveries/")):
         raise ValueError("production approval caller references isolated candidate paths")
     if (f"allowed_repository_id: '{repository_id}'" not in promotion_caller
@@ -1405,6 +1512,15 @@ def validate_github_only_production_workflow_pins(
     if ("emergency_stop:" not in promotion_caller
             or "vars.CLASFLO_PRODUCTION_EMERGENCY_STOP" not in promotion_caller):
         raise ValueError("production approval caller is missing the separate fail-closed emergency stop")
+    if "vars.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true'" not in promotion_caller:
+        raise ValueError("production approval caller is missing the default-off activation gate")
+    caller_group = re.search(r"(?m)^  group: ([^\s]+)$", promotion_caller)
+    if not caller_group or caller_group.group(1) != "clasflo-production-single-approval-caller":
+        raise ValueError("production caller must use its distinct serialization group")
+    if ("on:\n  push:\n    branches: [main]\n    paths:\n"
+            "      - '.release/production-candidates/*.json'\n"
+            "      - '.release/production-recoveries/*.json'" not in promotion_caller):
+        raise ValueError("production caller must trigger only on approved candidate or recovery metadata")
     if "pull-requests: read" not in promotion_caller or "id-token: write" not in promotion_caller:
         raise ValueError("production approval caller permissions are incomplete")
     return True

@@ -1,0 +1,20 @@
+name: Credential-free production caller/reusable concurrency acceptance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/promote-production.yml'
+      - '.github/workflows/accept-concurrency.yml'
+      - '.github/workflows/accept-concurrency-caller.yml'
+      - 'scripts/promote_release.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clasflo-production-single-approval-caller
+  cancel-in-progress: false
+
+jobs:
+  invoke_reusable:
+    uses: ./.github/workflows/accept-concurrency.yml
