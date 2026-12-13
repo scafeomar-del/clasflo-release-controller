@@ -15,7 +15,8 @@ from release_controller import (schema_check, discover_schema_evidence,
                                 validate_candidate_manifest,
                                 slsa_verifier_compatible_payload, verify_build_record,
                                 reject_duplicate_candidate, select_build_record,
-                                select_reusable_build)
+                                select_reusable_build,
+                                configured_production_baseline)
 
 
 def cloud_build_options():
@@ -52,6 +53,11 @@ def main():
     repo = pathlib.Path.cwd()
     source_sha = os.environ["SOURCE_SHA"]
     baseline = os.environ["SCHEMA_BASELINE_SHA"]
+    candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
+    try:
+        trusted_production_baseline = configured_production_baseline()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     project = os.environ["CLOUD_PROJECT"]
     project_number = os.environ["CLOUD_PROJECT_NUMBER"]
     if not project_number.isdigit():
@@ -82,6 +88,7 @@ def main():
             os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
             expected_repository_id=os.environ.get("EXPECTED_REPOSITORY_ID"),
             expected_actor_id=os.environ.get("EXPECTED_ACTOR_ID"),
+            trusted_production_baseline=trusted_production_baseline,
         )
         manifest_evidence = evidence if source_result["migration_changes"] else None
         validate_schema_result(source_result, baseline, source_sha, manifest_evidence)
@@ -207,7 +214,6 @@ def main():
             "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         validate_candidate_manifest(manifest)
-        candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
         if candidate_environment not in {"isolated", "production"}:
             raise SystemExit("candidate environment is not authorized")
         candidate_directory = "candidates" if candidate_environment == "isolated" else "production-candidates"
