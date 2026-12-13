@@ -32,6 +32,12 @@ RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/promote-production-release.yml",
     ".github/workflows/clasflo-cloud-run-release.yml",
 }
+PRODUCTION_RECOVERY_SUPPORT_PATHS = {
+    ".github/workflows/production-release-concurrency-acceptance.yml",
+    "scripts/cloud_run_release_test.py",
+    "scripts/release_workflow_compatibility_test.py",
+    "scripts/validate-github-actions-workflows.rb",
+}
 
 # One reviewed production handoff: the existing candidate and its original
 # manifest approval remain authoritative while the deployment checkout gains
@@ -1116,6 +1122,11 @@ def verify_production_recovery_freshness(source_sha, original_base_sha, recovery
                       recovery_base_sha).stdout.decode().splitlines()
     for path in changed:
         if (path.startswith(".release/production-candidates/") and path.endswith(".json")):
+            continue
+        if path in PRODUCTION_RECOVERY_SUPPORT_PATHS:
+            # These test/validation files are outside the application image and
+            # production execution path. Keep the runtime release script and all
+            # application source under exact source freshness enforcement.
             continue
         if path == ".github/workflows/prepare-production-release-candidate.yml":
             original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()

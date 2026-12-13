@@ -134,7 +134,7 @@ jobs:
           APPROVAL_MODE: verified-human-candidate-merge
           CANDIDATE_APPROVAL_VERIFIED: ${{ steps.verify.outputs.candidate_verified }}
           CANDIDATE_SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
-          CANDIDATE_MANIFEST_COMMIT_SHA: ${{ steps.verify.outputs.manifest_commit_sha }}
+          CANDIDATE_MANIFEST_COMMIT_SHA: ${{ steps.verify.outputs.promotion_commit_sha }}
           CANDIDATE_RECOVERY_COMMIT_SHA: ${{ steps.verify.outputs.recovery_commit_sha }}
           CANDIDATE_RECOVERY_APPROVAL_VERIFIED: ${{ steps.verify.outputs.recovery_approval_verified }}
           CANDIDATE_IMAGE: ${{ steps.verify.outputs.image }}
