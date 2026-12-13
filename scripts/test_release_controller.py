@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 32376)
-Total output lines: 2179
-
 import base64
 import contextlib
 import hashlib
@@ -519,7 +516,1224 @@ on:
         check_emergency_stop("false")
         for value in ("true", "1", "yes"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "emergency stop"):
-                check_em…18376 tokens truncated…ource,
+                check_emergency_stop(value)
+
+    def test_rollback_restores_prior_traffic_or_leaves_new_service_dark(self):
+        calls = []
+        restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)),
+                        [{"revisionName": "stable-001", "percent": 100}],
+                        "trial", "isolated", "us-east1")
+        self.assertIn("--to-revisions=stable-001=100", calls[-1][0])
+        restore_traffic(lambda args, **kwargs: calls.append((args, kwargs)), [],
+                        "trial", "isolated", "us-east1")
+        self.assertEqual(len(calls), 1)  # A no-traffic new service is already safely dark.
+
+    def test_duplicate_candidate_branch_or_image_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "candidate already exists"):
+            reject_duplicate_candidate(existing_branch=True,
+                                       existing_image_revisions=(), image="unused")
+        with self.assertRaisesRegex(ValueError, "exact image digest"):
+            reject_duplicate_candidate(existing_branch=False,
+                                       existing_image_revisions={IMAGE_URI + "@" + DIGEST},
+                                       image=IMAGE_URI + "@" + DIGEST)
+        reject_duplicate_candidate(existing_branch=False,
+                                   existing_image_revisions=(), image=IMAGE_URI + "@" + DIGEST)
+
+    def test_resumable_candidate_requires_unique_exact_tag_and_zero_traffic(self):
+        image = IMAGE_URI + "@" + DIGEST
+        revision = {
+            "metadata": {"name": "clasflo-release-prototype-00002-qix"},
+            "spec": {"containers": [{"image": image}]},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        service = {"status": {"traffic": [{
+            "tag": "approved-candidate", "revisionName": "clasflo-release-prototype-00002-qix",
+            "url": "https://tag.example", "percent": 0,
+        }]}}
+        self.assertEqual(find_resumable_candidate_url([revision], service, image), "https://tag.example")
+        self.assertIsNone(find_resumable_candidate_url([], service, image))
+        for revisions, status, message in (
+            ([revision], {"traffic": []}, "uniquely tagged"),
+            ([revision], {"traffic": [{**service["status"]["traffic"][0], "revisionName": "other"}]}, "uniquely tagged"),
+            ([revision], {"traffic": [{**service["status"]["traffic"][0], "percent": 100}]}, "uniquely tagged"),
+            ([revision, dict(revision, metadata={"name": "duplicate"})], service["status"], "multiple Cloud Run revisions"),
+        ):
+            bad_service = {"status": status}
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                find_resumable_candidate_url(revisions, bad_service, image)
+        bad_url = {"status": {"traffic": [{**service["status"]["traffic"][0], "url": "http://unsafe.example"}]}}
+        with self.assertRaisesRegex(ValueError, "uniquely tagged"):
+            find_resumable_candidate_url([revision], bad_url, image)
+
+    def test_health_probe_token_requires_the_exact_cloud_run_audience(self):
+        audience = "https://clasflo-release-prototype.example"
+        self.assertEqual(validate_health_probe_token("jwt", audience, audience), "jwt")
+        for token, token_audience, service_url in (
+            ("", audience, audience),
+            ("jwt", "https://other.example", audience),
+            ("jwt", audience, "http://unsafe.example"),
+        ):
+            with self.subTest(token_audience=token_audience, service_url=service_url), \
+                    self.assertRaisesRegex(ValueError, "candidate health token"):
+                validate_health_probe_token(token, token_audience, service_url)
+
+    def test_no_migration_diff_passes_without_historical_reconciliation(self):
+        result = schema_check(self.baseline, self.candidate, self.root)
+        self.assertTrue(result["compatible"])
+        self.assertEqual(result["migration_changes"], [])
+        self.assertEqual(result["verified_migrations"], [])
+
+    def test_non_ancestor_baseline_fails_closed(self):
+        self.git("checkout", "--orphan", "unrelated")
+        self.git("rm", "-rf", ".")
+        (self.root / "other.txt").write_text("other\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-m", "unrelated")
+        unrelated = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "not an ancestor"):
+            schema_check(unrelated, self.candidate, self.root)
+
+    def test_migration_source_hash_comes_from_candidate_commit_and_verified_run(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        path.write_bytes(b"uncommitted bytes")
+        with self.assertRaisesRegex(ValueError, "independently verified"):
+            schema_check(self.baseline, candidate, self.root)
+
+        verification_sha = candidate
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt",
+                             f"Applied candidate SQL: {sql_hash}\n")
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+        evidence = {
+            "independent_verification": True,
+            "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": verification_sha, "run_attempt": 1,
+                "event": "workflow_dispatch", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "repository_id": 100, "actor_id": 200,
+                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run = {
+            "id": 77, "head_sha": verification_sha, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
+            "workflow_id": 88,
+            "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        artifacts = {"artifacts": [{
+            "id": 99, "expired": False, "digest": artifact_digest,
+            "name": "fortune-frenzy-migration-verification-77",
+        }]}
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, artifacts]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            result = schema_check(self.baseline, candidate, self.root, evidence,
+                                  "read-token", "owner/repo")
+        self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
+        self.assertEqual(result["candidate_sha"], candidate)
+        validate_schema_result(result, self.baseline, candidate, evidence)
+        manifest = {
+            "format": "clasflo-release-candidate/v2", "source_sha": candidate,
+            "schema_baseline_sha": self.baseline, "schema": result,
+            "schema_evidence": evidence, "source_uri": SOURCE_URI,
+            "source_archive_sha256": ARCHIVE_SHA, "image_uri": IMAGE_URI,
+            "image_digest": DIGEST, "build_id": BUILD_ID,
+            "controller_sha": "e" * 40, "promotion_controller_sha": "f" * 40,
+            "provenance_verified": True, "prepared_at_utc": "2026-12-10T00:00:00Z",
+            "prepared_seconds": 1.0,
+        }
+        validate_candidate_manifest(manifest)
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, artifacts]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            self.assertEqual(
+                reverify_manifest_schema(manifest, repo_root=self.root,
+                                          github_token="read-token", repo_full_name="owner/repo",
+                                          expected_repository_id=100, expected_actor_id=200),
+                result,
+            )
+
+    def test_promotion_simulation_revalidates_verified_migrations_without_cloud_mutation(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt",
+                             f"Applied candidate SQL: {sql_hash}\n")
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+        evidence = {
+            "independent_verification": True,
+            "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
+                "event": "workflow_dispatch", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "repository_id": 100, "actor_id": 200,
+                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run_payload = {
+            "id": 77, "head_sha": candidate, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        artifacts_payload = {"artifacts": [{
+            "id": 99, "expired": False, "digest": artifact_digest,
+            "name": "fortune-frenzy-migration-verification-77",
+        }]}
+        with patch("release_controller._github_get_json",
+                   side_effect=[run_payload, artifacts_payload]), \
+             patch("release_controller.urllib.request.build_opener") as schema_opener:
+            schema_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            schema = schema_check(self.baseline, candidate, self.root, evidence,
+                                  "read-token", "owner/repo")
+        controller_sha = "1" * 40
+        promotion_sha = "2" * 40
+        manifest = {
+            "format": "clasflo-release-candidate/v2", "source_sha": candidate,
+            "schema_baseline_sha": self.baseline, "schema": schema,
+            "schema_evidence": evidence, "source_archive_sha256": hashlib.sha256(b"archive").hexdigest(),
+            "source_uri": SOURCE_URI, "build_id": BUILD_ID,
+            "image_uri": "us-east1-docker.pkg.dev/isolated/candidates/clasflo",
+            "image_digest": DIGEST,
+            "provenance_verified": True, "controller_sha": controller_sha,
+            "promotion_controller_sha": promotion_sha,
+            "prepared_at_utc": "2026-12-10T12:00:00Z", "prepared_seconds": 1.0,
+        }
+        manifest_path = f".release/candidates/{candidate}.json"
+        merge_commit = "f" * 40
+        pr = {
+            "number": 580, "merged_at": "2026-12-10T12:00:00Z",
+            "merged_by": {"type": "User", "id": 279347726},
+            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            "head": {"repo": {"full_name": "owner/repo"}},
+            "merge_commit_sha": merge_commit,
+        }
+        promoter = ("name: Promote\non:\n  push:\n    branches: [main]\n    paths:\n"
+                    "      - '.release/candidates/*.json'\n      - '.release/recoveries/*.json'\n"
+                    "permissions:\n  contents: read\njobs:\n  promote:\n"
+                    "    permissions:\n      actions: read\n      contents: read\n"
+                    "      pull-requests: read\n      id-token: write\n"
+                    f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@{promotion_sha}\n"
+                    "    with:\n"
+                    f"      controller_sha: {promotion_sha}\n"
+                    "      candidate_promotion_controller_shas_json: '[\"" + promotion_sha + "\"]'\n"
+                    "      allowed_repository_id: '100'\n      allowed_owner_id: '101'\n"
+                    "      allowed_actor_id: '279347726'\n      cloud_project_number: '123'\n"
+                    "      preparation_controller_shas_json: '[\"" + controller_sha + "\"]'\n"
+                    "      cloud_project: configured\n      cloud_region: configured\n"
+                    "      workload_identity_provider: configured\n      promote_service_account: configured\n"
+                    "      runtime_service_account: configured\n      trial_service: configured\n"
+                    "      schema_baseline_sha: configured\n      artifact_repository: configured\n"
+                    "      emergency_stop: false\n")
+        archive = b"archive"
+        calls = []
+        cloud_mutations = []
+
+        def fake_run(args, *, capture=True, timeout=900, env=None):
+            calls.append(list(args))
+            if args[:3] == ["git", "diff", "--name-only"]:
+                return manifest_path
+            if args[:2] == ["git", "show"]:
+                if args[2].endswith(manifest_path):
+                    return json.dumps(manifest)
+                if args[2].endswith("prepare-release-candidate.yml"):
+                    return (f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{controller_sha}\n"
+                            f"      controller_sha: {controller_sha}\n      promotion_controller_sha: {promotion_sha}\n")
+                return promoter
+            if args[:2] == ["git", "rev-parse"]:
+                return candidate
+            if args[:2] in (["git", "cat-file"], ["git", "merge-base"]):
+                return ""
+            if args[:3] == ["gcloud", "storage", "cp"]:
+                pathlib.Path(args[-1]).write_bytes(archive)
+                return ""
+            if args[:3] == ["gcloud", "builds", "list"]:
+                return json.dumps([{"id": BUILD_ID, "status": "SUCCESS",
+                                    "substitutions": {
+                                        "_SOURCE_SHA": candidate,
+                                        "_SOURCE_ARCHIVE_SHA256": manifest["source_archive_sha256"],
+                                    }}])
+            if args[:4] == ["gcloud", "artifacts", "docker", "images"]:
+                return "{}"
+            if args[:4] == ["gcloud", "run", "services", "get-iam-policy"]:
+                return json.dumps({"bindings": [{
+                    "role": "roles/run.invoker", "condition": None,
+                    "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"],
+                }]})
+            if args[:4] == ["gcloud", "run", "revisions", "list"]:
+                return "[]"
+            if args[:4] == ["gcloud", "run", "services", "describe"]:
+                return json.dumps({"status": {
+                    "url": "https://service.example",
+                    "traffic": [{"tag": "approved-candidate", "revisionName": "candidate-002",
+                                 "url": "https://candidate.example"}],
+                }})
+            if args[:3] == ["gcloud", "auth", "print-identity-token"]:
+                return "fake-identity-token"
+            if args[:3] == ["gcloud", "run", "deploy"]:
+                cloud_mutations.append("deploy")
+                return ""
+            if args[:3] == ["gcloud", "run", "services"] and "update-traffic" in args:
+                cloud_mutations.append("update-traffic")
+                return ""
+            if args[:2] == ["go", "install"] or args[0].endswith("/slsa-verifier"):
+                return ""
+            raise AssertionError(f"unexpected command in mocked promotion: {args[:4]}")
+
+        env = {
+            "EMERGENCY_STOP": "false", "GITHUB_TOKEN_CONTEXT_REPOSITORY": "owner/repo",
+            "GITHUB_SHA": merge_commit, "GITHUB_RUN_ID": "1",
+            "GITHUB_STEP_SUMMARY": "", "GH_TOKEN": "read-token",
+            "ALLOWED_ACTOR_ID": "279347726", "CONTROLLER_SHA": promotion_sha,
+            "PREPARATION_CONTROLLER_SHAS_JSON": json.dumps([controller_sha]),
+            "CANDIDATE_PROMOTION_CONTROLLER_SHAS_JSON": json.dumps([promotion_sha]),
+            "SCHEMA_BASELINE_SHA": self.baseline, "CONTROLLER_DIR": ".",
+            "EXPECTED_REPOSITORY_ID": "100", "EXPECTED_OWNER_ID": "101", "EXPECTED_ACTOR_ID": "200",
+            "CLOUD_PROJECT": "isolated", "CLOUD_PROJECT_NUMBER": "123",
+            "CLOUD_REGION": "us-east1", "ARTIFACT_REPOSITORY": "candidates",
+            "TRIAL_SERVICE": "clasflo-release-prototype",
+            "PROMOTE_SERVICE_ACCOUNT": "promoter@example.iam.gserviceaccount.com",
+            "RUNTIME_SERVICE_ACCOUNT": "runtime@example.iam.gserviceaccount.com",
+            "CANDIDATE_HEALTH_ID_TOKEN": "fake-identity-token",
+            "CANDIDATE_HEALTH_TOKEN_AUDIENCE": "https://service.example",
+        }
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        real_subprocess_run = subprocess.run
+
+        def fake_subprocess_run(args, **kwargs):
+            if args[:4] == ["gcloud", "run", "services", "describe"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"status": {
+                    "traffic": [{"revisionName": "stable-001", "percent": 100}],
+                }}))
+            return real_subprocess_run(args, **kwargs)
+
+        previous_cwd = pathlib.Path.cwd()
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(promote_release, "run", side_effect=fake_run), \
+             patch.object(promote_release, "fetch_merged_pr_for_commit", return_value=pr), \
+             patch.object(promote_release, "verify_build_record") as verify_build, \
+             patch.object(promote_release, "slsa_verifier_compatible_payload", return_value={}) as verify_provenance, \
+             patch.object(promote_release.subprocess, "run", side_effect=fake_subprocess_run), \
+             patch("release_controller._github_get_json",
+                   side_effect=[run_payload, artifacts_payload]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener, \
+             patch.object(promote_release.urllib.request, "urlopen", return_value=response), \
+             contextlib.redirect_stdout(io.StringIO()):
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes
+            os.chdir(self.root)
+            try:
+                promote_release.main()
+            finally:
+                os.chdir(previous_cwd)
+
+        verify_build.assert_called_once()
+        verify_provenance.assert_called_once()
+        self.assertEqual(cloud_mutations, ["deploy", "update-traffic"])
+        deploy = next(args for args in calls if args[:3] == ["gcloud", "run", "deploy"])
+        self.assertIn("--no-traffic", deploy)
+        traffic = next(args for args in calls if args[:4] == ["gcloud", "run", "services", "update-traffic"])
+        self.assertIn("--to-revisions=candidate-002=100", traffic)
+        self.assertNotIn("--to-latest=100", traffic)
+
+    def test_schema_evidence_rejects_failed_or_substituted_run_and_artifact(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "tied to its exact evidence source"):
+            schema_check(self.baseline, candidate, self.root, {
+                "independent_verification": True,
+                "candidate_sha": "e" * 40,
+            })
+        evidence = {
+            "independent_verification": True, "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": hashlib.sha256(SQL).hexdigest(),
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
+                "event": "workflow_dispatch", "workflow_id": 88, "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
+                "artifact_name": "fortune-frenzy-migration-verification-77",
+                "artifact_digest": "sha256:" + "f" * 64,
+            },
+        }
+        failed_run = {
+            "id": 77, "head_sha": candidate, "status": "completed",
+            "conclusion": "failure", "run_attempt": 1, "event": "workflow_dispatch",
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        with patch("release_controller._github_get_json", return_value=failed_run):
+            with self.assertRaisesRegex(ValueError, "conclusion"):
+                schema_check(self.baseline, candidate, self.root, evidence,
+                             "read-token", "owner/repo")
+
+    def test_schema_evidence_rejects_missing_expired_altered_incomplete_and_mismatched_records(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "add migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+        artifact_buffer = io.BytesIO()
+        with zipfile.ZipFile(artifact_buffer, "w") as archive:
+            archive.writestr("migration-verification.txt", f"Applied candidate SQL: {sql_hash}\n")
+        artifact_bytes = artifact_buffer.getvalue()
+        artifact_digest = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+        evidence = {
+            "independent_verification": True, "candidate_sha": candidate,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": candidate, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": candidate, "run_attempt": 1,
+                "event": "workflow_dispatch", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "repository_id": 100, "actor_id": 200,
+                "artifact_id": 99, "artifact_name": "fortune-frenzy-migration-verification-77",
+                "artifact_digest": artifact_digest,
+            },
+        }
+        run = {
+            "id": 77, "head_sha": candidate, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "workflow_dispatch",
+            "workflow_id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml", "head_branch": "main",
+            "repository": {"id": 100}, "actor": {"id": 200},
+        }
+        artifact = {"id": 99, "expired": False, "digest": artifact_digest,
+                    "name": "fortune-frenzy-migration-verification-77"}
+
+        with self.assertRaisesRegex(ValueError, "independently verified"):
+            schema_check(self.baseline, candidate, self.root, None, "read-token", "owner/repo")
+
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, {"artifacts": [{**artifact, "expired": True}]}]):
+            with self.assertRaisesRegex(ValueError, "missing, expired, or substituted"):
+                schema_check(self.baseline, candidate, self.root, evidence,
+                             "read-token", "owner/repo")
+
+        with patch("release_controller._github_get_json",
+                   side_effect=[run, {"artifacts": [artifact]}]), \
+             patch("release_controller.urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value.__enter__.return_value.read.return_value = artifact_bytes + b"altered"
+            with self.assertRaisesRegex(ValueError, "digest does not match"):
+                schema_check(self.baseline, candidate, self.root, evidence,
+                             "read-token", "owner/repo")
+
+        incomplete = {**evidence, "verified_migrations": []}
+        with self.assertRaisesRegex(ValueError, "lacks independently verified mapping"):
+            schema_check(self.baseline, candidate, self.root, incomplete,
+                         "read-token", "owner/repo")
+
+        mismatched_source = {**evidence, "candidate_sha": "e" * 40}
+        with self.assertRaisesRegex(ValueError, "tied to its exact evidence source"):
+            schema_check(self.baseline, candidate, self.root, mismatched_source,
+                         "read-token", "owner/repo")
+
+        altered_hash = {**evidence, "verified_migrations": [{
+            **evidence["verified_migrations"][0], "sha256": "f" * 64,
+        }]}
+        with self.assertRaisesRegex(ValueError, "hash differs"):
+            schema_check(self.baseline, candidate, self.root, altered_hash,
+                         "read-token", "owner/repo")
+
+        stale_run = {**evidence, "verification": {
+            **evidence["verification"], "head_sha": "e" * 40,
+        }}
+        with self.assertRaisesRegex(ValueError, "verification run is not tied"):
+            schema_check(self.baseline, candidate, self.root, stale_run,
+                         "read-token", "owner/repo")
+
+    def test_automatic_schema_evidence_ingestion_binds_exact_trusted_run_and_artifacts(self):
+        path = self.root / MIGRATION
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "PR verified migration source")
+        evidence_source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        # Model GitHub's squash merge: main contains the exact verified bytes,
+        # but the resulting commit is not a descendant of the PR head.
+        self.git("checkout", self.baseline, "-b", "squash-merged-main")
+        (self.root / MIGRATION).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / MIGRATION).write_bytes(SQL)
+        self.git("add", MIGRATION)
+        self.git("commit", "-m", "squash merge verified migration")
+        candidate = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        sql_hash = hashlib.sha256(SQL).hexdigest()
+
+        def zip_bytes(name, content):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr(name, content)
+            return buffer.getvalue()
+
+        migration_archive = zip_bytes("migration-verification.txt",
+                                      f"Applied candidate SQL: {sql_hash}\n")
+        migration_digest = "sha256:" + hashlib.sha256(migration_archive).hexdigest()
+        evidence = {
+            "independent_verification": True,
+            "candidate_sha": evidence_source,
+            "verified_migrations": [{
+                "version": "20990101000000", "name": "trial", "path": MIGRATION,
+                "source_commit": evidence_source, "sha256": sql_hash,
+            }],
+            "verification": {
+                "run_id": 77, "head_sha": evidence_source, "run_attempt": 1,
+                "event": "pull_request", "workflow_id": 88,
+                "workflow_path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                "repository_id": 100, "actor_id": 200, "artifact_id": 99,
+                "artifact_name": "fortune-frenzy-migration-verification-77",
+                "artifact_digest": migration_digest.removeprefix("sha256:"),
+            },
+        }
+        manifest_archive = zip_bytes("fortune-frenzy-evidence.json", json.dumps(evidence))
+        manifest_digest = "sha256:" + hashlib.sha256(manifest_archive).hexdigest()
+        workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                    "state": "active"}
+        trusted_run = {
+            "id": 77, "run_number": 4, "head_sha": evidence_source, "status": "completed",
+            "conclusion": "success", "run_attempt": 1, "event": "pull_request",
+            "workflow_id": 88,
+            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "head_branch": "feature", "repository": {"id": 100}, "actor": {"id": 200},
+            "pull_requests": [{
+                "base": {"ref": "main", "repo": {"id": 100}},
+                "head": {"sha": evidence_source, "repo": {"id": 100}},
+            }],
+        }
+        manifest_artifact = {
+            "id": 101, "name": "fortune-frenzy-schema-evidence-77",
+            "expired": False, "digest": manifest_digest,
+        }
+        merged_pr = [{
+            "merged_at": "2026-12-11T00:50:47Z",
+            "head": {"sha": evidence_source, "repo": {"id": 100}},
+            "base": {"ref": "main", "repo": {"id": 100}},
+        }]
+        migration_artifact = {
+            "id": 99, "name": "fortune-frenzy-migration-verification-77",
+            "expired": False, "digest": migration_digest,
+        }
+        with patch("release_controller._github_get_json", side_effect=[
+                workflow, {"workflow_runs": [trusted_run]}, merged_pr,
+                {"artifacts": [manifest_artifact]}, trusted_run, merged_pr,
+                {"artifacts": [migration_artifact]}]), \
+             patch("release_controller._github_get_bytes",
+                   side_effect=[manifest_archive, migration_archive]):
+            result = schema_check(
+                self.baseline, candidate, self.root, github_token="read-token",
+                repo_full_name="owner/repo", expected_repository_id="100",
+                expected_actor_id="200")
+        self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
+
+    def test_automatic_schema_evidence_rejects_untrusted_actor_and_wrong_artifact_name(self):
+        candidate = self.baseline
+        workflow = {"id": 88, "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+                    "state": "active"}
+        untrusted_run = {
+            "id": 77, "head_sha": candidate, "status": "completed", "conclusion": "success",
+            "run_attempt": 1, "event": "workflow_dispatch", "workflow_id": 88,
+            "path": ".github/workflows/fortune-frenzy-migration-verification.yml",
+            "head_branch": "main", "repository": {"id": 100}, "actor": {"id": 201},
+        }
+        with patch("release_controller._github_get_json", side_effect=[
+                workflow, {"workflow_runs": [untrusted_run]}]):
+            with self.assertRaisesRegex(ValueError, "no successful trusted migration verification"):
+                discover_schema_evidence(candidate, self.root, "read-token", "owner/repo",
+                                         expected_repository_id="100", expected_actor_id="200")
+
+        trusted_run = {**untrusted_run, "actor": {"id": 200}}
+        with patch("release_controller._github_get_json", side_effect=[
+                workflow, {"workflow_runs": [trusted_run]},
+                {"artifacts": [{"id": 101, "name": "substituted-artifact",
+                                "expired": False, "digest": "sha256:" + "a" * 64}]}]):
+            with self.assertRaisesRegex(ValueError, "no unique, retained schema evidence artifact"):
+                discover_schema_evidence(candidate, self.root, "read-token", "owner/repo",
+                                         expected_repository_id="100", expected_actor_id="200")
+
+    def test_cloud_build_record_must_match_exact_commit_archive_and_digest(self):
+        build = {
+            "id": BUILD_ID,
+            "status": "SUCCESS",
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
+            "steps": BUILD_STEPS,
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA,
+                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "source": {"storageSource": {
+                "bucket": "demo-source",
+                "object": f"release-candidates/{SOURCE_SHA}/candidate-1.tar.gz",
+            }},
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                            source_uri=SOURCE_URI)
+        build["substitutions"]["_SOURCE_SHA"] = "d" * 40
+        with self.assertRaisesRegex(ValueError, "exact application commit"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
+    def test_build_record_rejects_missing_or_substituted_archive_hash(self):
+        build = {
+            "id": BUILD_ID, "status": "SUCCESS",
+            "source": {"storageSource": {
+                "bucket": "demo-source",
+                "object": f"release-candidates/{SOURCE_SHA}/candidate-1.tar.gz",
+            }},
+            "sourceProvenance": {"fileHashes": {SOURCE_URI + "#1": {
+                "fileHash": [{"type": "SHA256",
+                              "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+            }}},
+            "steps": BUILD_STEPS,
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA, "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                            source_uri=SOURCE_URI)
+        build["sourceProvenance"]["fileHashes"][SOURCE_URI + "#1"]["fileHash"][0]["value"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "exact archive SHA-256"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI, digest=DIGEST,
+                                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
+    def test_cloud_build_staging_copy_is_verified_against_exact_source_hash(self):
+        staged_uri = f"gs://demo-source/cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz"
+        build = {
+            "id": BUILD_ID,
+            "status": "SUCCESS",
+            "source": {"storageSource": {
+                "bucket": "demo-source", "object": f"cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz",
+                "generation": "7",
+            }},
+            "sourceProvenance": {
+                "resolvedStorageSource": {
+                    "bucket": "demo-source", "object": f"cloud-build-staging/{SOURCE_SHA}/candidate-1/build.tar.gz",
+                },
+                "fileHashes": {staged_uri + "#7": {
+                    "fileHash": [{"type": "SHA256",
+                                  "value": base64.urlsafe_b64encode(bytes.fromhex(ARCHIVE_SHA)).decode("ascii")}],
+                }},
+            },
+            "steps": BUILD_STEPS,
+            "substitutions": {
+                "_SOURCE_SHA": SOURCE_SHA,
+                "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                "_IMAGE_TAG": "candidate-1",
+            },
+            "results": {"images": [{"name": f"{IMAGE_URI}:candidate-1", "digest": DIGEST}]},
+        }
+        resolved = verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                       digest=DIGEST, source_sha=SOURCE_SHA,
+                                       source_archive_sha256=ARCHIVE_SHA,
+                                       source_uri=SOURCE_URI)
+        self.assertEqual(resolved, staged_uri + "#7")
+        build["source"]["storageSource"]["object"] = "cloud-build-staging/other-commit/candidate-1/build.tar.gz"
+        with self.assertRaisesRegex(ValueError, "different source archive"):
+            verify_build_record(build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                digest=DIGEST, source_sha=SOURCE_SHA,
+                                source_archive_sha256=ARCHIVE_SHA,
+                                source_uri=SOURCE_URI)
+
+    def test_production_build_lookup_describes_only_manifest_build_id(self):
+        record = {"id": BUILD_ID, "status": "SUCCESS", "substitutions": {
+            "_SOURCE_SHA": SOURCE_SHA,
+            "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+            "_IMAGE_TAG": "candidate-1",
+        }}
+        with patch.object(promote_release, "run", return_value=json.dumps(record)) as mocked:
+            selected = promote_release.read_exact_build_record(
+                BUILD_ID, project="clasflo-production-20261128", region="us-east1",
+                source_sha=SOURCE_SHA, archive_sha256=ARCHIVE_SHA)
+        self.assertEqual(selected, record)
+        self.assertEqual(mocked.call_args.args[0], [
+            "gcloud", "builds", "describe", BUILD_ID,
+            "--project", "clasflo-production-20261128", "--region", "us-east1", "--format=json"])
+        with patch.object(promote_release, "run", return_value=json.dumps(
+                {**record, "substitutions": {**record["substitutions"], "_SOURCE_SHA": "0" * 40}})):
+            with self.assertRaisesRegex(ValueError, "exactly one matching submitted build"):
+                promote_release.read_exact_build_record(
+                    BUILD_ID, project="clasflo-production-20261128", region="us-east1",
+                    source_sha=SOURCE_SHA, archive_sha256=ARCHIVE_SHA)
+
+    def test_build_selection_requires_exactly_one_source_hash_match(self):
+        rows = [{"id": BUILD_ID, "substitutions": {
+            "_SOURCE_SHA": SOURCE_SHA,
+            "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+            "_IMAGE_TAG": "candidate-1",
+        }}]
+        self.assertEqual(select_build_record(rows, source_sha=SOURCE_SHA,
+                                             source_archive_sha256=ARCHIVE_SHA,
+                                             image_tag="candidate-1"), rows[0])
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            select_build_record(rows + rows, source_sha=SOURCE_SHA,
+                                source_archive_sha256=ARCHIVE_SHA,
+                                image_tag="candidate-1")
+
+    def _reusable_build_fixture(self):
+        tag = f"candidate-{SOURCE_SHA[:12]}-10-1"
+        source_uri = f"gs://demo-source/release-candidates/{SOURCE_SHA}/{tag}.tar.gz"
+        staged_object = f"cloud-build-staging/{SOURCE_SHA}/{tag}/staged.tar.gz"
+        resolved_uri = f"gs://demo-source/{staged_object}#7"
+        return {
+            "id": BUILD_ID, "status": "SUCCESS",
+            "substitutions": {"_SOURCE_SHA": SOURCE_SHA,
+                               "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA,
+                               "_IMAGE_TAG": tag},
+            "source": {"storageSource": {"bucket": "demo-source",
+                                            "object": staged_object,
+                                            "generation": "7"}},
+            "sourceProvenance": {
+                "resolvedStorageSource": {"bucket": "demo-source",
+                                           "object": staged_object},
+                "fileHashes": {resolved_uri: {"fileHash": [{
+                    "type": "SHA256",
+                    "value": base64.b64encode(bytes.fromhex(ARCHIVE_SHA)).decode(),
+                }]}},
+            },
+            "steps": [
+                {"name": "gcr.io/cloud-builders/gsutil",
+                 "args": ["cp", source_uri, "/workspace/source.tar.gz"]},
+                {"name": "gcr.io/cloud-builders/gcloud",
+                 "args": [f"echo '{ARCHIVE_SHA}  /workspace/source.tar.gz' | sha256sum -c - && tar -xzf /workspace/source.tar.gz && echo '{SOURCE_SHA}'"]},
+            ],
+            "results": {"images": [{"name": f"{IMAGE_URI}:{tag}", "digest": DIGEST}]},
+        }
+
+    def test_reuse_existing_build_requires_exact_immutable_source_and_digest(self):
+        build = self._reusable_build_fixture()
+        selected = select_reusable_build(
+            build, build_id=BUILD_ID, image_uri=IMAGE_URI,
+            source_sha=SOURCE_SHA, source_bucket="demo-source")
+        self.assertEqual(selected["image_digest"], DIGEST)
+        self.assertEqual(selected["source_archive_sha256"], ARCHIVE_SHA)
+        self.assertTrue(selected["resolved_source_uri"].startswith("gs://demo-source/cloud-build-staging/"))
+
+        for mutate, message in (
+            (lambda row: row.update(status="FAILURE"), "missing, unsuccessful"),
+            (lambda row: row["substitutions"].update(_SOURCE_SHA="d" * 40), "exact source commit"),
+            (lambda row: row["results"]["images"][0].update(digest="latest"), "immutable image digest"),
+            (lambda row: row["steps"][0]["args"].__setitem__(1, "gs://other/source.tar.gz"), "exact candidate path"),
+        ):
+            invalid = self._reusable_build_fixture()
+            mutate(invalid)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                select_reusable_build(invalid, build_id=BUILD_ID, image_uri=IMAGE_URI,
+                                      source_sha=SOURCE_SHA, source_bucket="demo-source")
+
+    def _cloud_build_provenance_fixture(self, config_form="inline", *, legacy=True):
+        build_uri = (f"https://cloudbuild.googleapis.com/v1/projects/123456789/"
+                     f"locations/us-east1/builds/{BUILD_ID}")
+        staged_uri = SOURCE_URI + "#1"
+        substitutions = {"_SOURCE_SHA": SOURCE_SHA,
+                         "_SOURCE_ARCHIVE_SHA256": ARCHIVE_SHA}
+        if config_form == "inline":
+            config = {"steps": [{"name": "gcr.io/cloud-builders/docker"}],
+                      "options": {"requestedVerifyOption": "VERIFIED"},
+                      "substitutions": substitutions}
+            external = {"buildConfig": base64.b64encode(
+                json.dumps(config, separators=(",", ":")).encode()).decode(),
+                "gcsPath": {"bucket": "demo-source",
+                            "object": SOURCE_URI.removeprefix("gs://demo-source/"),
+                            "generation": 1},
+                "substitutions": {}}
+        else:
+            external = {"buildConfigSource": {
+                "repository": "https://github.com/example/repo",
+                "ref": "a" * 40, "path": "cloudbuild.yaml"},
+                "substitutions": substitutions}
+        v1 = {"build": {"inTotoSlsaProvenanceV1": {
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": "https://cloud.google.com/build/gcb-buildtypes/google-worker/v1",
+                    "externalParameters": external,
+                    "internalParameters": {},
+                    "resolvedDependencies": [{"uri": staged_uri,
+                                               "digest": {"sha256": ARCHIVE_SHA}}]},
+                "runDetails": {
+                    "builder": {"id": "https://cloudbuild.googleapis.com/GoogleHostedWorker"},
+                    "metadata": {"invocationId": build_uri}, "byproducts": []}},
+            "subject": [{"digest": {"sha256": "b" * 64}}]}},
+            "envelope": {"payload": "signed-v1", "signatures": [{"sig": "signed-v1"}]}}
+        records = [v1]
+        if legacy:
+            records.append({"build": {"intotoStatement": {
+                "predicateType": "https://slsa.dev/provenance/v0.1",
+                "subject": [{"digest": {"sha256": "b" * 64}}],
+                "slsaProvenance": {
+                    "builder": {"id": "https://cloudbuild.googleapis.com/GoogleHostedWorker@v0.3"},
+                    "metadata": {"buildInvocationId": build_uri},
+                    "materials": [{"uri": staged_uri, "digest": {"sha256": ARCHIVE_SHA}}],
+                    "recipe": {"arguments": {
+                        "name": "projects/123456789/locations/us-east1/builds/build-1",
+                        "substitutions": substitutions}}}}},
+                "envelope": {"payload": "signed-v0.1", "signatures": [{"sig": "signed-v0.1"}]}})
+        return {"image_summary": {"digest": DIGEST,
+                                  "fully_qualified_digest": f"{IMAGE_URI}@{DIGEST}"},
+                "provenance_summary": {"provenance": records}}
+
+    def _verify_cloud_build_fixture(self, payload):
+        return verify_artifact_provenance(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
+    def test_slsa_v1_inline_build_config_and_build_config_source_are_supported(self):
+        for form in ("inline", "source"):
+            with self.subTest(form=form):
+                payload = self._cloud_build_provenance_fixture(form, legacy=False)
+                self.assertIs(self._verify_cloud_build_fixture(payload),
+                              payload["provenance_summary"]["provenance"][0])
+
+    def test_slsa_v1_accepts_reported_safe_integral_float_generation_exactly(self):
+        generation = 1797122740690180
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        external = statement["predicate"]["buildDefinition"]["externalParameters"]
+        external["gcsPath"]["generation"] = float(generation)
+        source_uri = SOURCE_URI + f"#{generation}"
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = source_uri
+
+        result = verify_artifact_provenance(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=source_uri)
+        self.assertIs(result, payload["provenance_summary"]["provenance"][0])
+
+    def test_slsa_v1_gcs_path_generation_rejects_invalid_numbers_and_mismatches(self):
+        invalid_generations = (
+            True, False, 0, -1, 1.5, float("nan"), float("inf"), -float("inf"),
+            (1 << 53), float(1 << 53), "1", None,
+        )
+        for generation in invalid_generations:
+            with self.subTest(generation=repr(generation)):
+                payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+                statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+                statement["predicate"]["buildDefinition"]["externalParameters"]["gcsPath"]["generation"] = generation
+                with self.assertRaisesRegex(ValueError, "SLSA v1 gcsPath is malformed"):
+                    self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["externalParameters"]["gcsPath"]["generation"] = 2
+        with self.assertRaisesRegex(ValueError, "does not match the exact resolved source generation"):
+            self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = SOURCE_URI + "#2"
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
+            self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = SOURCE_URI + "#1#extra"
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
+            self._verify_cloud_build_fixture(payload)
+
+    def test_pinned_slsa_cli_receives_validated_legacy_statement_only(self):
+        payload = self._cloud_build_provenance_fixture("inline")
+        compatible = slsa_verifier_compatible_payload(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+        self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
+        self.assertIn("intotoStatement", compatible["provenance_summary"]["provenance"][0]["build"])
+
+    def test_slsa_v1_accepts_exact_project_id_invocation_and_rejects_another_project(self):
+        payload = self._cloud_build_provenance_fixture("inline")
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["runDetails"]["metadata"]["invocationId"] = (
+            f"https://cloudbuild.googleapis.com/v1/projects/demo/locations/us-east1/builds/{BUILD_ID}")
+        compatible = slsa_verifier_compatible_payload(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+        self.assertEqual(len(compatible["provenance_summary"]["provenance"]), 1)
+
+        statement["predicate"]["runDetails"]["metadata"]["invocationId"] = (
+            f"https://cloudbuild.googleapis.com/v1/projects/another-project/locations/us-east1/builds/{BUILD_ID}")
+        with self.assertRaisesRegex(ValueError, "did not independently match"):
+            slsa_verifier_compatible_payload(
+                payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+                project_id="demo", project_number="123456789", region="us-east1",
+                source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
+    def test_slsa_compatibility_rejects_either_record_when_its_identity_or_digest_differs(self):
+        mutations = (
+            (0, lambda statement: statement["predicate"]["runDetails"].__setitem__(
+                "metadata", {"invocationId": "https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/other"})),
+            (0, lambda statement: statement["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"].__setitem__(
+                "sha256", "d" * 64)),
+            (0, lambda statement: statement["subject"][0]["digest"].__setitem__("sha256", "d" * 64)),
+            (1, lambda statement: statement["slsaProvenance"]["metadata"].__setitem__(
+                "buildInvocationId", "https://cloudbuild.googleapis.com/v1/projects/123456789/locations/us-east1/builds/other")),
+            (1, lambda statement: statement["slsaProvenance"]["materials"][0]["digest"].__setitem__(
+                "sha256", "d" * 64)),
+            (1, lambda statement: statement["subject"][0]["digest"].__setitem__("sha256", "d" * 64)),
+        )
+        for index, mutate in mutations:
+            payload = self._cloud_build_provenance_fixture("inline")
+            record = payload["provenance_summary"]["provenance"][index]
+            statement = record["build"].get("inTotoSlsaProvenanceV1", record["build"].get("intotoStatement"))
+            mutate(statement)
+            with self.subTest(record=index, statement=statement), self.assertRaises(ValueError):
+                slsa_verifier_compatible_payload(
+                    payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+                    project_id="demo", project_number="123456789", region="us-east1",
+                    source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+                    source_uri=SOURCE_URI, resolved_source_uri=SOURCE_URI + "#1")
+
+    def test_cloud_build_provenance_rejects_malformed_missing_unexpected_and_mismatched_data(self):
+        cases = []
+        missing = self._cloud_build_provenance_fixture("inline", legacy=False)
+        del missing["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"]
+        cases.append((missing, "exactly one of buildConfig"))
+        both = self._cloud_build_provenance_fixture("inline", legacy=False)
+        both["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfigSource"] = {"repository": "https://github.com/example/repo", "ref": "a" * 40, "path": "cloudbuild.yaml"}
+        cases.append((both, "exactly one of buildConfig"))
+        malformed = self._cloud_build_provenance_fixture("inline", legacy=False)
+        malformed["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"] = "%%%"
+        cases.append((malformed, "inline buildConfig is malformed"))
+        unexpected = self._cloud_build_provenance_fixture("inline", legacy=False)
+        encoded = unexpected["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"]
+        config = json.loads(base64.b64decode(encoded))
+        config["unexpectedField"] = True
+        unexpected["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["externalParameters"]["buildConfig"] = base64.b64encode(json.dumps(config).encode()).decode()
+        cases.append((unexpected, "unexpected structure"))
+        mismatch = self._cloud_build_provenance_fixture("inline", legacy=False)
+        mismatch["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["sha256"] = "d" * 64
+        cases.append((mismatch, "No signed Cloud Build provenance"))
+        wrong_builder = self._cloud_build_provenance_fixture("source", legacy=False)
+        wrong_builder["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]["predicate"]["runDetails"]["builder"]["id"] = "https://untrusted.example/builder"
+        cases.append((wrong_builder, "untrusted builder identity"))
+        for payload, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self._verify_cloud_build_fixture(payload)
+
+        wrong_digest = self._cloud_build_provenance_fixture("inline", legacy=False)
+        wrong_digest["image_summary"]["digest"] = "sha256:" + "d" * 64
+        with self.assertRaisesRegex(ValueError, "different image digest"):
+            self._verify_cloud_build_fixture(wrong_digest)
+
+
+    def test_human_authorization_fetches_merger_from_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "2026-12-10T00:01:48Z",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        full = {**associated, "merged_by": {"type": "User", "id": 279347726},
+                "head": {"repo": {"full_name": "owner/app"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/app"}}}
+        calls = []
+
+        def gh_api(path):
+            calls.append(path)
+            return [associated] if path.endswith("/pulls") else full
+
+        pr = fetch_merged_pr_for_commit("owner/app", commit, gh_api)
+        verify_human_authorization(pr, allowed_actor_id="279347726",
+                                   commit_sha=commit, source_sha="a" * 40)
+        self.assertEqual(pr["merged_by"]["id"], 279347726)
+        self.assertEqual(calls, [
+            f"repos/owner/app/commits/{commit}/pulls",
+            "repos/owner/app/pulls/580",
+        ])
+
+    def test_human_authorization_rejects_mismatched_full_pr_record(self):
+        commit = "f" * 40
+        associated = {"number": 580, "merged_at": "now",
+                      "merge_commit_sha": commit, "base": {"ref": "main"}}
+        calls = iter([[associated], {**associated, "merge_commit_sha": "e" * 40}])
+        with self.assertRaisesRegex(ValueError, "full candidate PR record"):
+            fetch_merged_pr_for_commit("owner/app", commit, lambda _: next(calls))
+
+    def test_manifest_separates_preparation_and_promotion_controller_pins(self):
+        manifest = {"controller_sha": "a" * 40,
+                    "promotion_controller_sha": "b" * 40}
+        verify_manifest_controller_pins(
+            manifest, preparation_shas=["a" * 40, "c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "preparation controller"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["c" * 40], promotion_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "pinned promoter"):
+            verify_manifest_controller_pins(
+                manifest, preparation_shas=["a" * 40], promotion_sha="d" * 40)
+
+    def test_candidate_workflow_pins_keep_preparer_and_promoter_distinct(self):
+        manifest = {"controller_sha": "a" * 40,
+                    "promotion_controller_sha": "b" * 40}
+        nl = os.linesep
+        prepare = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@"
+                   + "a" * 40 + nl + "      controller_sha: " + "a" * 40
+                   + nl + "      promotion_controller_sha: " + "b" * 40 + nl)
+        promote = ("uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote.yml@"
+                   + "b" * 40 + nl + "      controller_sha: " + "b" * 40
+                   + nl + "      cloud_project_number: configured" + nl)
+        validate_candidate_workflow_pins(manifest, prepare, promote)
+        with self.assertRaisesRegex(ValueError, "preparation workflow"):
+            validate_candidate_workflow_pins(
+                manifest, prepare.replace("b" * 40, "c" * 40), promote)
+
+    def test_service_invoker_must_be_preconfigured_unconditionally(self):
+        policy = {"bindings": [{"role": "roles/run.invoker",
+                               "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"]}]}
+        self.assertTrue(has_preconfigured_service_invoker(
+            policy, "promoter@example.iam.gserviceaccount.com"))
+        self.assertFalse(has_preconfigured_service_invoker(
+            policy, "another@example.iam.gserviceaccount.com"))
+        conditional = {"bindings": [{"role": "roles/run.invoker",
+                                     "members": ["serviceAccount:promoter@example.iam.gserviceaccount.com"],
+                                     "condition": {"expression": "true"}}]}
+        self.assertFalse(has_preconfigured_service_invoker(
+            conditional, "promoter@example.iam.gserviceaccount.com"))
+
+    def test_freshness_allows_only_release_candidate_metadata_after_source(self):
+        (self.root / ".release/candidates").mkdir(parents=True)
+        (self.root / ".release/candidates/example.json").write_text("{}\n")
+        (self.root / ".release/production-candidates").mkdir(parents=True)
+        (self.root / ".release/production-candidates/example.json").write_text("{}\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "release metadata only")
+        metadata_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, metadata_commit, self.root)
+
+        (self.root / "README.md").write_text("application changed\n", encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "application change")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, changed_commit, self.root)
+
+    def test_freshness_allows_only_pinned_release_caller_updates_after_source(self):
+        files = [".github/workflows/prepare-release-candidate.yml",
+                 ".github/workflows/promote-release-candidate.yml"]
+        approved_sha = "a" * 40
+        old_sha = "b" * 40
+        for path in files:
+            file_path = self.root / path
+            file_path.write_text(file_path.read_text().replace(old_sha, approved_sha), encoding="utf-8")
+        prepare_path = self.root / files[0]
+        with prepare_path.open("a", encoding="utf-8") as stream:
+            stream.write("      reuse_build_id:\n        description: Reuse a previously successful verified Cloud Build\n"
+                         "        required: false\n        type: string\n      reuse_build_id: ${{ inputs.reuse_build_id }}\n")
+        self.git("add", *files)
+        self.git("commit", "-m", "pin controller and add exact build resume input")
+        workflow_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_freshness(self.candidate, workflow_commit, self.root, approved_controller_sha=approved_sha)
+
+        prepare_path.write_text(prepare_path.read_text().replace("description: Exact main commit to prepare", "description: changed unrelated text"), encoding="utf-8")
+        self.git("add", files[0])
+        self.git("commit", "-m", "change unrelated workflow content")
+        changed_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+            verify_freshness(self.candidate, changed_commit, self.root, approved_controller_sha=approved_sha)
+
+        # Even a resume-only edit is rejected unless it matches the reviewed input exactly.
+        original = self.git("show", f"{workflow_commit}:{files[0]}").stdout.decode()
+        prepare_path.write_text(original.replace("${{ inputs.reuse_build_id }}", "${{ inputs.source_sha }}"), encoding="utf-8")
+        self.git("add", files[0])
+        self.git("commit", "-m", "change resume forwarding target")
+        resume_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        with self.assertRaisesRegex(ValueError, "resume configuration"):
+            verify_freshness(self.candidate, resume_commit, self.root, approved_controller_sha=approved_sha)
+
+        with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
+            verify_freshness(self.candidate, workflow_commit, self.root, approved_controller_sha="c" * 40)
+
+        (self.root / ".github/workflows/unrelated.yml").write_text("name: unrelated\n")
+        self.git("add", ".github/workflows/unrelated.yml")
+        self.git("commit", "-m", "change unrelated workflow")
+        with self.assertRaisesRegex(ValueError, "application or release-control"):
+            verify_freshness(self.candidate, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                             approved_controller_sha=approved_sha)
+
+    def test_production_freshness_allows_only_exact_reviewed_checkout_handoff(self):
+        source = "a" * 40
+        previous_controller = "b" * 40
+        current_controller = "c" * 40
+        workflow_path = self.root / ".github/workflows/clasflo-cloud-run-release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def workflow(controller_sha, *, fetch_depth=False, secret_picker=False):
+            depth = "          fetch-depth: 0\n" if fetch_depth else ""
+            picker_namespace = "secrets" if secret_picker else "vars"
+            return (
+                "name: Production release\njobs:\n  deploy:\n    steps:\n"
+                "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                "        with:\n          persist-credentials: false\n"
+                + depth +
+                "        env:\n"
+                f"          CLASFLO_GOOGLE_PICKER_API_KEY: ${{{{ {picker_namespace}.CLASFLO_GOOGLE_PICKER_API_KEY }}}}\n"
+                f"          PICKER_API_KEY: ${{{{ {picker_namespace}.CLASFLO_GOOGLE_PICKER_API_KEY }}}}\n"
+                "      - name: Check out pinned production release controller\n"
+                "        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                "        with:\n          repository: scafeomar-del/clasflo-release-controller\n"
+                f"          ref: {controller_sha}\n          path: release-controller\n"
+                "        env:\n"
+                f"          CONTROLLER_SHA: {controller_sha}\n"
+                f"          PREPARATION_CONTROLLER_SHAS_JSON: '[\"{previous_controller}\"]'\n"
+            )
+
+        workflow_path.write_text(workflow(previous_controller), encoding="utf-8")
+        self.git("add", str(workflow_path.relative_to(self.root)))
+        self.git("commit", "-m", "production release workflow source")
+        source = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        metadata_path = self.root / ".release/production-candidates" / f"{source}.json"
+        metadata_path.parent.mkdir(parents=True)
+        metadata_path.write_text("{}\n", encoding="utf-8")
+        self.git("add", str(metadata_path.relative_to(self.root)))
+        self.git("commit", "-m", "approved candidate manifest")
+        manifest_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
+
+        workflow_path.write_text(workflow(current_controller, fetch_depth=True, secret_picker=True), encoding="utf-8")
+        self.git("add", str(workflow_path.relative_to(self.root)))
+        self.git("commit", "-m", "reviewed production checkout history correction")
+        approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        policy = {"source_sha": source, "manifest_commit_sha": manifest_commit,
+                  "previous_controller_sha": previous_controller}
+        with patch("release_controller.PRODUCTION_CHECKOUT_HANDOFF", policy):
+            verify_freshness(
+                source, approved, self.root,
+                approved_controller_sha=previous_controller,
+                candidate_manifest_commit_sha=manifest_commit,
+                current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            mixed_secret_refs = workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
+                "${{ secrets.CLASFLO_GOOGLE_PICKER_API_KEY }}",
+                "${{ vars.CLASFLO_GOOGLE_PICKER_API_KEY }}", 1)
+            workflow_path.write_text(mixed_secret_refs, encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "leave one Picker key reference in a variable")
+            with self.assertRaisesRegex(ValueError, "Picker key secret migration"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            workflow_path.write_text(
+                workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
+                    "          fetch-depth: 0", "          fetch-depth: 1"), encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "wrong checkout depth")
+            with self.assertRaisesRegex(ValueError, "fetch-depth: 0"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            workflow_path.write_text(
+                workflow(current_controller, fetch_depth=True, secret_picker=True).replace(
+                    "name: Production release", "name: Production release with unrelated behavior"),
+                encoding="utf-8")
+            self.git("add", str(workflow_path.relative_to(self.root)))
+            self.git("commit", "-m", "unrelated workflow change")
+            with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            self.git("reset", "--hard", approved)
+            (self.root / "README.md").write_text("application change\n", encoding="utf-8")
+            self.git("add", "README.md")
+            self.git("commit", "-m", "unrelated application change")
+            with self.assertRaisesRegex(ValueError, "application or release-control"):
+                verify_freshness(
+                    source, self.git("rev-parse", "HEAD").stdout.decode().strip(), self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha=current_controller)
+
+            with self.assertRaisesRegex(ValueError, "executing SHA"):
+                verify_freshness(
+                    source, approved, self.root,
+                    approved_controller_sha=previous_controller,
+                    candidate_manifest_commit_sha=manifest_commit,
+                    current_controller_sha="d" * 40)
+
+    def test_production_workflow_pin_handoff_is_candidate_and_controller_bound(self):
+        previous = "b" * 40
+        current = "c" * 40
+        source = "a" * 40
+        manifest_commit = "d" * 40
+        manifest = {"controller_sha": previous, "promotion_controller_sha": previous}
+        prepare = (
+            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{previous}\n"
+            f"  controller_sha: {previous}\n  promotion_controller_sha: {previous}\n"
+            "  candidate_environment: production\n")
+        release = (
+            "on:\n  workflow_dispatch:\n    inputs:\n      mode:\n      confirm_cutover:\n"
+            f"  CONTROLLER_SHA: {current}\n"
+            f"  PREPARATION_CONTROLLER_SHAS_JSON: '[\"{previous}\"]'\n"
+            f"  repository: scafeomar-del/clasflo-release-controller\n  ref: {current}\n"
+            "  candidate_source_sha: source\n  candidate_manifest_commit_sha: merge\n"
+            "  environment: clasflo-production\n  CLASFLO_RELEASE_ENABLED: true\n"
+            "  VERIFY_ONLY: 'true'\n  promote_release.py\n  fetch-depth: 0\n")
+        policy = {"source_sha": source, "manifest_commit_sha": manifest_commit,
+                  "previous_controller_sha": previous}
+        with patch("release_controller.PRODUCTION_CHECKOUT_HANDOFF", policy):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, release, candidate_source_sha=source,
                 candidate_manifest_commit_sha=manifest_commit,
                 executing_controller_sha=current)
             with self.assertRaisesRegex(ValueError, "production release workflow"):
