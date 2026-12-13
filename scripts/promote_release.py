@@ -79,6 +79,7 @@ def verify_production_candidate_only():
             commit_sha=commit, source_sha=candidate_parent)
         verify_freshness(manifest["source_sha"], current_main_sha, repo_root=".",
                          approved_controller_sha=manifest["promotion_controller_sha"],
+                         approved_preparation_controller_sha=manifest["controller_sha"],
                          candidate_manifest_commit_sha=commit,
                          current_controller_sha=controller_sha)
     except ValueError as exc:

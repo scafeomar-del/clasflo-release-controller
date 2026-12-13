@@ -59,7 +59,8 @@ def main():
     main_sha = run(["git", "rev-parse", "refs/remotes/origin/main"], cwd=repo)
     try:
         verify_freshness(source_sha, main_sha, repo,
-                         approved_controller_sha=manifest["controller_sha"])
+                         approved_controller_sha=manifest["promotion_controller_sha"],
+                         approved_preparation_controller_sha=manifest["controller_sha"])
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     branch_prefix = "release-candidate" if candidate_environment == "isolated" else "production-release-candidate"
