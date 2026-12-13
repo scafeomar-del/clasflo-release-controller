@@ -1113,7 +1113,8 @@ def validate_production_recovery_manifest(recovery, manifest, *, candidate_commi
 
 def verify_production_recovery_freshness(source_sha, original_base_sha, recovery_base_sha,
                                          repo_root, *, original_controller_sha,
-                                         current_controller_sha):
+                                         current_controller_sha,
+                                         original_preparation_controller_sha):
     """Permit only the original candidate record and narrowly reviewed workflow pin/trigger updates."""
     verify_commit_range(original_base_sha, recovery_base_sha, repo_root)
     verify_freshness(source_sha, original_base_sha, repo_root,
@@ -1131,10 +1132,35 @@ def verify_production_recovery_freshness(source_sha, original_base_sha, recovery
         if path == ".github/workflows/prepare-production-release-candidate.yml":
             original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()
             current = run_git(repo_root, "show", f"{recovery_base_sha}:{path}").stdout.decode()
-            original_pins = re.sub(r"(?m)^(\s+promotion_controller_sha: )[0-9a-f]{40}$", r"\1PIN", original)
-            current_pins = re.sub(r"(?m)^(\s+promotion_controller_sha: )[0-9a-f]{40}$", r"\1PIN", current)
+            pin_patterns = (
+                (r"(?m)^(\s+uses: scafeomar-del/clasflo-release-controller/\.github/workflows/prepare\.yml@)[0-9a-f]{40}$",
+                 original_preparation_controller_sha, current_controller_sha),
+                (r"(?m)^(\s+controller_sha: )[0-9a-f]{40}$",
+                 original_preparation_controller_sha, current_controller_sha),
+                (r"(?m)^(\s+promotion_controller_sha: )[0-9a-f]{40}$",
+                 original_controller_sha, current_controller_sha),
+            )
+
+            def normalize_preparation(value, expected_pins):
+                result = value
+                for pattern, expected in zip((item[0] for item in pin_patterns), expected_pins):
+                    matches = list(re.finditer(pattern, result))
+                    if len(matches) != 1:
+                        raise ValueError("production recovery preparation workflow pin set is incomplete")
+                    match = matches[0]
+                    pin = re.search(r"[0-9a-f]{40}$", match.group(0)).group(0)
+                    if pin != expected:
+                        raise ValueError("production recovery preparation pin differs from the approved immutable controller")
+                    result = result[:match.start()] + match.group(0).replace(pin, "PIN") + result[match.end():]
+                return result
+
+            original_pins = normalize_preparation(
+                original, (original_preparation_controller_sha,
+                           original_preparation_controller_sha, original_controller_sha))
+            current_pins = normalize_preparation(
+                current, (current_controller_sha, current_controller_sha, current_controller_sha))
             if original_pins != current_pins:
-                raise ValueError("production recovery changes exceeded the exact preparation promoter pin update")
+                raise ValueError("production recovery changes exceeded exact preparation controller pin updates")
             continue
         if path == ".github/workflows/promote-production-release.yml":
             original = run_git(repo_root, "show", f"{original_base_sha}:{path}").stdout.decode()
@@ -1154,6 +1180,21 @@ def verify_production_recovery_freshness(source_sha, original_base_sha, recovery
                     if pin != expected:
                         raise ValueError("production recovery workflow pin differs from the approved controller SHA")
                     result = result[:match.start()] + match.group(0).replace(pin, "PIN") + result[match.end():]
+                prep_list_pattern = r"(?m)^(\s*preparation_controller_shas_json: ')([^']+)(')$"
+                prep_matches = list(re.finditer(prep_list_pattern, result))
+                if len(prep_matches) != 1:
+                    raise ValueError("production recovery preparation-controller allowlist is incomplete")
+                prep_match = prep_matches[0]
+                try:
+                    prep_shas = json.loads(prep_match.group(2))
+                except (json.JSONDecodeError, TypeError):
+                    prep_shas = None
+                expected_prep_shas = ([original_preparation_controller_sha] if not allow_recovery_trigger else
+                                      [original_preparation_controller_sha, current_controller_sha])
+                if prep_shas != expected_prep_shas:
+                    raise ValueError("production recovery preparation-controller allowlist changed unexpectedly")
+                result = (result[:prep_match.start()] + prep_match.group(1) + "PREPARATION_PINS" +
+                          prep_match.group(3) + result[prep_match.end():])
                 if allow_recovery_trigger:
                     old_group = "  group: clasflo-production-single-approval\n"
                     new_group = "  group: clasflo-production-single-approval-caller\n"

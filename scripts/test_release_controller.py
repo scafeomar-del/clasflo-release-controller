@@ -1889,7 +1889,7 @@ on:
         caller_file = self.root / caller_path
         runtime_file = self.root / runtime_path
         prep_file.write_text(
-            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prep}\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prep}\n"
             f"  controller_sha: {prep}\n  promotion_controller_sha: {old}\n",
             encoding="utf-8")
         caller_file.write_text(
@@ -1897,7 +1897,8 @@ on:
             "      - '.release/production-candidates/*.json'\n"
             "concurrency:\n  group: clasflo-production-single-approval\n"
             f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{old}\n"
-            f"    controller_sha: {old}\n",
+            f"    controller_sha: {old}\n"
+            f"      preparation_controller_shas_json: '[\"{prep}\"]'\n",
             encoding="utf-8")
         runtime_file.parent.mkdir(parents=True, exist_ok=True)
         runtime_file.write_text("release runtime\n", encoding="utf-8")
@@ -1918,21 +1919,55 @@ on:
         candidate_dir = self.root / ".release/production-candidates"
         candidate_dir.mkdir(parents=True)
         (candidate_dir / f"{source}.json").write_text("{}\n", encoding="utf-8")
-        prep_file.write_text(prep_file.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8").replace(f"prepare.yml@{prep}", f"prepare.yml@{new}")
+            .replace(f"controller_sha: {prep}", f"controller_sha: {new}")
+            .replace(f"promotion_controller_sha: {old}", f"promotion_controller_sha: {new}"),
+            encoding="utf-8")
         caller_file.write_text(
             caller_file.read_text(encoding="utf-8").replace(old, new)
             .replace("      - '.release/production-candidates/*.json'\n",
                      "      - '.release/production-candidates/*.json'\n"
                      "      - '.release/production-recoveries/*.json'\n")
             .replace("clasflo-production-single-approval\n",
-                     "clasflo-production-single-approval-caller\n"),
+                     "clasflo-production-single-approval-caller\n")
+            .replace(f"preparation_controller_shas_json: '[\"{prep}\"]'",
+                     f"preparation_controller_shas_json: '[\"{prep}\",\"{new}\"]'"),
             encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-m", "approved controller pins and production recovery trigger")
         recovery_base = self.git("rev-parse", "HEAD").stdout.decode().strip()
         verify_production_recovery_freshness(
             source, source_base, recovery_base, self.root,
-            original_controller_sha=old, current_controller_sha=new)
+            original_controller_sha=old, current_controller_sha=new,
+            original_preparation_controller_sha=prep)
+
+        self.git("reset", "--hard", recovery_base)
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8").replace(
+                f"prepare.yml@{new}", f"prepare.yml@{'e' * 40}"),
+            encoding="utf-8")
+        self.git("add", prep_path)
+        self.git("commit", "-m", "mismatched preparation controller pin")
+        with self.assertRaisesRegex(ValueError, "preparation pin differs"):
+            verify_production_recovery_freshness(
+                source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                self.root, original_controller_sha=old, current_controller_sha=new,
+                original_preparation_controller_sha=prep)
+
+        self.git("reset", "--hard", recovery_base)
+        caller_file.write_text(
+            caller_file.read_text(encoding="utf-8").replace(
+                f'preparation_controller_shas_json: \'["{prep}","{new}"]\'',
+                f'preparation_controller_shas_json: \'["{prep}","{new}","{"f" * 40}"]\''),
+            encoding="utf-8")
+        self.git("add", caller_path)
+        self.git("commit", "-m", "unreviewed preparation controller allowlist entry")
+        with self.assertRaisesRegex(ValueError, "allowlist changed unexpectedly"):
+            verify_production_recovery_freshness(
+                source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                self.root, original_controller_sha=old, current_controller_sha=new,
+                original_preparation_controller_sha=prep)
 
         self.git("reset", "--hard", recovery_base)
         caller_file.write_text(caller_file.read_text(encoding="utf-8") + "# unrelated workflow change\n",
@@ -1942,7 +1977,8 @@ on:
         with self.assertRaisesRegex(ValueError, "changed beyond reviewed"):
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
-                self.root, original_controller_sha=old, current_controller_sha=new)
+                self.root, original_controller_sha=old, current_controller_sha=new,
+                original_preparation_controller_sha=prep)
 
         self.git("reset", "--hard", recovery_base)
         runtime_file.write_text("release runtime modified after candidate approval\n", encoding="utf-8")
@@ -1951,7 +1987,8 @@ on:
         with self.assertRaisesRegex(ValueError, "unrelated main changes"):
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
-                self.root, original_controller_sha=old, current_controller_sha=new)
+                self.root, original_controller_sha=old, current_controller_sha=new,
+                original_preparation_controller_sha=prep)
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
         candidate_sha = "a" * 40
