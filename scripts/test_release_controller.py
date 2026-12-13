@@ -207,6 +207,7 @@ on:
                 "  candidate_source_sha: x\n  workflow_dispatch:\n  mode:\n"
                 "  confirm_cutover:\n  environment: clasflo-production\n"
                 "  CLASFLO_RELEASE_ENABLED: true\n  VERIFY_ONLY: 'true'\n"
+                f"  repository: scafeomar-del/clasflo-release-controller\n  ref: {promotion_controller}\n"
                 "  promote_release.py")
         with self.assertRaisesRegex(ValueError, "production candidate namespace"):
             validate_production_candidate_workflow_pins(
