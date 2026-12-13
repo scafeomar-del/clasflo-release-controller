@@ -160,12 +160,14 @@ class ReleaseControllerTests(unittest.TestCase):
             validate_candidate_pr_paths([production], source, environment="staging")
 
     def test_production_candidate_pins_bind_both_workflows_to_controller(self):
-        controller = "1" * 40
-        manifest = {"controller_sha": controller, "promotion_controller_sha": controller}
+        preparation_controller = "1" * 40
+        promotion_controller = "2" * 40
+        manifest = {"controller_sha": preparation_controller,
+                    "promotion_controller_sha": promotion_controller}
         prepare = f"""
-uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{controller}
-  controller_sha: {controller}
-  promotion_controller_sha: {controller}
+uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{preparation_controller}
+  controller_sha: {preparation_controller}
+  promotion_controller_sha: {promotion_controller}
   candidate_environment: production
 """
         release = f"""
@@ -174,7 +176,8 @@ on:
     inputs:
       mode:
       confirm_cutover:
-  CONTROLLER_SHA: {controller}
+  CONTROLLER_SHA: {promotion_controller}
+  PREPARATION_CONTROLLER_SHAS_JSON: '["{preparation_controller}"]'
   candidate_source_sha: source
   candidate_manifest_commit_sha: merge
   environment: clasflo-production
@@ -186,12 +189,16 @@ on:
         with self.assertRaisesRegex(ValueError, "production preparation workflow"):
             validate_production_candidate_workflow_pins(
                 {**manifest, "controller_sha": "2" * 40}, prepare, release)
-        with self.assertRaisesRegex(ValueError, "release workflow"):
+        with self.assertRaisesRegex(ValueError, "promotion controller"):
             validate_production_candidate_workflow_pins(
-                {**manifest, "promotion_controller_sha": "2" * 40}, prepare, release)
+                {**manifest, "promotion_controller_sha": "3" * 40}, prepare, release)
+        with self.assertRaisesRegex(ValueError, "controller pins"):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, release.replace(preparation_controller, "3" * 40, 1))
         with self.assertRaisesRegex(ValueError, "manifest commit input"):
             validate_production_candidate_workflow_pins(
-                manifest, prepare, f"  CONTROLLER_SHA: {controller}\n"
+                manifest, prepare, f"  CONTROLLER_SHA: {promotion_controller}\n"
+                f"  PREPARATION_CONTROLLER_SHAS_JSON: '[\"{preparation_controller}\"]'\n"
                 "  candidate_source_sha: x\n  workflow_dispatch:\n  mode:\n"
                 "  confirm_cutover:\n  environment: clasflo-production\n"
                 "  CLASFLO_RELEASE_ENABLED: true\n  VERIFY_ONLY: 'true'\n"
@@ -1674,6 +1681,7 @@ on:
         release = (
             "on:\n  workflow_dispatch:\n    inputs:\n      mode:\n      confirm_cutover:\n"
             f"  CONTROLLER_SHA: {current}\n"
+            f"  PREPARATION_CONTROLLER_SHAS_JSON: '[\"{previous}\"]'\n"
             f"  repository: scafeomar-del/clasflo-release-controller\n  ref: {current}\n"
             "  candidate_source_sha: source\n  candidate_manifest_commit_sha: merge\n"
             "  environment: clasflo-production\n  CLASFLO_RELEASE_ENABLED: true\n"
@@ -1755,6 +1763,7 @@ on:
         release_path = ".github/workflows/clasflo-cloud-run-release.yml"
         approved_sha = "a" * 40
         old_sha = "b" * 40
+        approved_promotion_sha = "f" * 40
         prep_file = self.root / prep_path
         prep_file.write_text(
             "name: Prepare production candidate\non:\n  workflow_dispatch:\n    inputs:\n"
@@ -1779,6 +1788,8 @@ on:
 
         prep_file.write_text(
             prep_file.read_text(encoding="utf-8").replace(old_sha, approved_sha).replace(
+                f"promotion_controller_sha: {approved_sha}",
+                f"promotion_controller_sha: {approved_promotion_sha}").replace(
                 "        type: string\n",
                 "        type: string\n"
                 "      reuse_build_id:\n"
@@ -1789,12 +1800,16 @@ on:
                     "      reuse_build_id: ${{ inputs.reuse_build_id }}\n"),
             encoding="utf-8")
         release_file.write_text(
-            release_file.read_text(encoding="utf-8").replace(old_sha, approved_sha),
+            release_file.read_text(encoding="utf-8").replace(old_sha, approved_promotion_sha).replace(
+                f"'[\"{approved_promotion_sha}\"]'",
+                f"'[\"{approved_sha}\"]'"),
             encoding="utf-8")
         self.git("add", prep_path, release_path)
         self.git("commit", "-m", "pin production preparation and promotion controller")
         approved = self.git("rev-parse", "HEAD").stdout.decode().strip()
-        verify_freshness(source, approved, self.root, approved_controller_sha=approved_sha)
+        verify_freshness(source, approved, self.root,
+                         approved_controller_sha=approved_promotion_sha,
+                         approved_preparation_controller_sha=approved_sha)
 
         release_file.write_text(
             release_file.read_text(encoding="utf-8").replace(
@@ -1804,17 +1819,21 @@ on:
         self.git("commit", "-m", "change unrelated production release workflow content")
         with self.assertRaisesRegex(ValueError, "workflow changes exceed"):
             verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
-                             self.root, approved_controller_sha=approved_sha)
+                             self.root, approved_controller_sha=approved_promotion_sha,
+                             approved_preparation_controller_sha=approved_sha)
 
         self.git("reset", "--hard", approved)
         release_file.write_text(
-            release_file.read_text(encoding="utf-8").replace(approved_sha, "d" * 40),
+            release_file.read_text(encoding="utf-8").replace(
+                f"CONTROLLER_SHA: {approved_promotion_sha}",
+                "CONTROLLER_SHA: " + "d" * 40),
             encoding="utf-8")
         self.git("add", release_path)
         self.git("commit", "-m", "pin an unapproved production controller")
         with self.assertRaisesRegex(ValueError, "controller pin does not match approved SHA"):
             verify_freshness(source, self.git("rev-parse", "HEAD").stdout.decode().strip(),
-                             self.root, approved_controller_sha=approved_sha)
+                             self.root, approved_controller_sha=approved_promotion_sha,
+                             approved_preparation_controller_sha=approved_sha)
 
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
