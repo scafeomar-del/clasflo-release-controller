@@ -262,3 +262,13 @@ def main():
         expected_ledger_sha256=args.ledger_sha256, changes=changes,
         repo_root=root, github_token=os.environ.get("GH_TOKEN"),
         repo_full_name=os.environ.get("GITHUB_REPOSITORY"),
+        expected_repository_id=args.repository_id,
+        expected_actor_id=args.actor_id)
+    print(json.dumps(validated, sort_keys=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Production migration evidence rejected safely: {error}") from error
