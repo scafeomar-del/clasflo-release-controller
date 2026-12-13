@@ -1230,7 +1230,9 @@ on:
                       "substitutions": substitutions}
             external = {"buildConfig": base64.b64encode(
                 json.dumps(config, separators=(",", ":")).encode()).decode(),
-                "gcsPath": {"bucket": "demo-source", "object": "source.tar.gz", "generation": 1},
+                "gcsPath": {"bucket": "demo-source",
+                            "object": SOURCE_URI.removeprefix("gs://demo-source/"),
+                            "generation": 1},
                 "substitutions": {}}
         else:
             external = {"buildConfigSource": {
@@ -1281,6 +1283,53 @@ on:
                 payload = self._cloud_build_provenance_fixture(form, legacy=False)
                 self.assertIs(self._verify_cloud_build_fixture(payload),
                               payload["provenance_summary"]["provenance"][0])
+
+    def test_slsa_v1_accepts_reported_safe_integral_float_generation_exactly(self):
+        generation = 1797122740690180
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        external = statement["predicate"]["buildDefinition"]["externalParameters"]
+        external["gcsPath"]["generation"] = float(generation)
+        source_uri = SOURCE_URI + f"#{generation}"
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = source_uri
+
+        result = verify_artifact_provenance(
+            payload, image_uri=IMAGE_URI, digest=DIGEST, build_id=BUILD_ID,
+            project_id="demo", project_number="123456789", region="us-east1",
+            source_sha=SOURCE_SHA, source_archive_sha256=ARCHIVE_SHA,
+            source_uri=SOURCE_URI, resolved_source_uri=source_uri)
+        self.assertIs(result, payload["provenance_summary"]["provenance"][0])
+
+    def test_slsa_v1_gcs_path_generation_rejects_invalid_numbers_and_mismatches(self):
+        invalid_generations = (
+            True, False, 0, -1, 1.5, float("nan"), float("inf"), -float("inf"),
+            (1 << 53), float(1 << 53), "1", None,
+        )
+        for generation in invalid_generations:
+            with self.subTest(generation=repr(generation)):
+                payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+                statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+                statement["predicate"]["buildDefinition"]["externalParameters"]["gcsPath"]["generation"] = generation
+                with self.assertRaisesRegex(ValueError, "SLSA v1 gcsPath is malformed"):
+                    self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["externalParameters"]["gcsPath"]["generation"] = 2
+        with self.assertRaisesRegex(ValueError, "does not match the exact resolved source generation"):
+            self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = SOURCE_URI + "#2"
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
+            self._verify_cloud_build_fixture(payload)
+
+        payload = self._cloud_build_provenance_fixture("inline", legacy=False)
+        statement = payload["provenance_summary"]["provenance"][0]["build"]["inTotoSlsaProvenanceV1"]
+        statement["predicate"]["buildDefinition"]["resolvedDependencies"][-1]["uri"] = SOURCE_URI + "#1#extra"
+        with self.assertRaisesRegex(ValueError, "No signed Cloud Build provenance"):
+            self._verify_cloud_build_fixture(payload)
 
     def test_pinned_slsa_cli_receives_validated_legacy_statement_only(self):
         payload = self._cloud_build_provenance_fixture("inline")

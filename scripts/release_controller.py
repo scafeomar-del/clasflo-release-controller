@@ -6,6 +6,7 @@ import binascii
 import hashlib
 import io
 import json
+import math
 import pathlib
 import re
 import subprocess
@@ -23,6 +24,7 @@ MIGRATION_EVIDENCE_WORKFLOW = ".github/workflows/fortune-frenzy-migration-verifi
 MIGRATION_EVIDENCE_ARTIFACT_PREFIX = "fortune-frenzy-schema-evidence-"
 MIGRATION_REPORT_ARTIFACT_PREFIX = "fortune-frenzy-migration-verification-"
 MAX_EVIDENCE_ARCHIVE_BYTES = 20 * 1024 * 1024
+MAX_SAFE_INTEGER = (1 << 53) - 1
 RELEASE_WORKFLOW_PIN_FILES = {
     ".github/workflows/prepare-release-candidate.yml",
     ".github/workflows/promote-release-candidate.yml",
@@ -741,7 +743,8 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                     or not isinstance(metadata, dict)):
                 raise ValueError("SLSA v1 provenance has an untrusted builder identity")
             invocation = metadata.get("invocationId")
-            substitutions = _cloud_build_v1_substitutions(definition.get("externalParameters"))
+            substitutions = _cloud_build_v1_substitutions(
+                definition.get("externalParameters"), resolved_source_uri=resolved_source_uri)
             dependencies = definition.get("resolvedDependencies", [])
             if not isinstance(dependencies, list):
                 raise ValueError("SLSA v1 resolved dependencies are malformed")
@@ -772,12 +775,12 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
         if (not isinstance(envelope, dict) or not envelope.get("payload")
                 or not isinstance(envelope.get("signatures"), list) or not envelope["signatures"]):
             raise ValueError("Cloud Build provenance has no signed envelope")
-        source_uris = {source_uri}
-        if resolved_source_uri:
-            source_uris.add(resolved_source_uri)
         source_material_matches = any(
-            isinstance(item, dict) and any(item.get("uri") == uri or item.get("uri", "").startswith(uri + "#")
-                for uri in source_uris)
+            isinstance(item, dict)
+            and (item.get("uri") == resolved_source_uri if resolved_source_uri else
+                 (item.get("uri") == source_uri
+                  or (isinstance(item.get("uri"), str)
+                      and item["uri"].startswith(source_uri + "#"))))
             and item.get("digest", {}).get("sha256") == source_archive_sha256
             for item in dependencies
         )
@@ -800,7 +803,7 @@ def verify_artifact_provenance(payload, *, image_uri, digest, build_id, project_
                 valid_records[0][1])
 
 
-def _cloud_build_v1_substitutions(external_parameters):
+def _cloud_build_v1_substitutions(external_parameters, *, resolved_source_uri=None):
     """Read Cloud Build v1 substitutions from either documented config form."""
     if not isinstance(external_parameters, dict):
         raise ValueError("SLSA v1 external parameters are missing")
@@ -819,12 +822,32 @@ def _cloud_build_v1_substitutions(external_parameters):
         raise ValueError("SLSA v1 external substitutions are malformed")
     if "gcsPath" in external_parameters:
         gcs_path = external_parameters["gcsPath"]
+        generation = gcs_path.get("generation") if isinstance(gcs_path, dict) else None
+        generation_is_safe_integer = (
+            type(generation) is int and 1 <= generation <= MAX_SAFE_INTEGER
+        )
+        if type(generation) is float:
+            generation_is_safe_integer = (
+                math.isfinite(generation)
+                and generation.is_integer()
+                and 1 <= generation <= MAX_SAFE_INTEGER
+                and int(generation) <= MAX_SAFE_INTEGER
+                and float(int(generation)) == generation
+            )
         if (not isinstance(gcs_path, dict)
                 or set(gcs_path) - {"bucket", "object", "generation"}
                 or not isinstance(gcs_path.get("bucket"), str) or not gcs_path["bucket"]
                 or not isinstance(gcs_path.get("object"), str) or not gcs_path["object"]
-                or type(gcs_path.get("generation")) is not int or gcs_path["generation"] < 1):
+                or not generation_is_safe_integer):
             raise ValueError("SLSA v1 gcsPath is malformed")
+        if resolved_source_uri is not None:
+            parsed_source = urllib.parse.urlsplit(resolved_source_uri)
+            expected_object = parsed_source.path.lstrip("/")
+            if (parsed_source.scheme != "gs" or parsed_source.query
+                    or parsed_source.netloc != gcs_path["bucket"]
+                    or expected_object != gcs_path["object"]
+                    or parsed_source.fragment != str(int(generation))):
+                raise ValueError("SLSA v1 gcsPath does not match the exact resolved source generation")
     if "sourceToBuild" in external_parameters:
         source_to_build = external_parameters["sourceToBuild"]
         if (not isinstance(source_to_build, dict)
