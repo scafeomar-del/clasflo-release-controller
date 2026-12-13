@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -47,6 +48,66 @@ def discover_candidate_schema_evidence(source_sha, repo, *, env=None):
     )
 
 
+def ensure_archive_read_access(source_uri, promotion_service_account, *, run=run):
+    """Grant and verify READER on one immutable source object only."""
+    if (not isinstance(source_uri, str) or not source_uri.startswith("gs://")
+            or "*" in source_uri or "?" in source_uri):
+        raise ValueError("source archive URI must identify one exact Cloud Storage object")
+    if (not isinstance(promotion_service_account, str)
+            or not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com",
+                                promotion_service_account)):
+        raise ValueError("promotion service account must be an exact service account email")
+    entity = f"user-{promotion_service_account}"
+
+    def describe():
+        raw = run(["gcloud", "storage", "objects", "describe", source_uri, "--format=json"])
+        try:
+            result = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("source archive metadata is not valid JSON") from exc
+        if not isinstance(result, dict):
+            raise ValueError("source archive metadata is invalid")
+        return result
+
+    before = describe()
+    generation = str(before.get("generation", ""))
+    metageneration = str(before.get("metageneration", ""))
+    acl = before.get("acl")
+    if not generation.isdigit() or not metageneration.isdigit() or not isinstance(acl, list):
+        raise ValueError("source archive generation and object ACL are required")
+    if any(isinstance(entry, dict) and entry.get("entity") in {
+            "allUsers", "allAuthenticatedUsers"} for entry in acl):
+        raise ValueError("source archive has a public ACL and cannot be used for a release")
+    target = [entry for entry in acl if isinstance(entry, dict) and entry.get("entity") == entity]
+    if len(target) > 1:
+        raise ValueError("promotion service account has duplicate source archive ACL entries")
+    if target:
+        if target[0].get("role") != "READER":
+            raise ValueError("existing promotion ACL is broader than the required source archive reader grant")
+        return {"generation": generation, "access": "already-present"}
+
+    run(["gcloud", "storage", "objects", "update", source_uri,
+         f"--add-acl-grant=entity={entity},role=READER",
+         f"--if-generation-match={generation}",
+         f"--if-metageneration-match={metageneration}", "--quiet"], capture=False)
+    after = describe()
+    after_generation = str(after.get("generation", ""))
+    after_acl = after.get("acl")
+    if after_generation != generation or not isinstance(after_acl, list):
+        raise ValueError("source archive changed while its reader ACL was being verified")
+    after_target = [entry for entry in after_acl
+                    if isinstance(entry, dict) and entry.get("entity") == entity]
+    if len(after_target) != 1 or after_target[0].get("role") != "READER":
+        raise ValueError("source archive reader ACL did not become active")
+    original_acl = {(entry.get("entity"), entry.get("role")) for entry in acl
+                    if isinstance(entry, dict)}
+    verified_acl = {(entry.get("entity"), entry.get("role")) for entry in after_acl
+                    if isinstance(entry, dict)}
+    if verified_acl != original_acl | {(entity, "READER")}:
+        raise ValueError("source archive ACL changed beyond the exact reader grant")
+    return {"generation": generation, "access": "granted-and-verified"}
+
+
 def main():
     started = time.monotonic()
     repo = pathlib.Path.cwd()
@@ -60,6 +121,12 @@ def main():
     repository = os.environ["ARTIFACT_REPOSITORY"]
     image_name = os.environ["IMAGE_NAME"]
     bucket = os.environ["SOURCE_BUCKET"]
+    candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
+    if candidate_environment not in {"isolated", "production"}:
+        raise SystemExit("candidate environment is not authorized")
+    promotion_service_account = os.environ.get("PROMOTION_SERVICE_ACCOUNT", "").strip()
+    if candidate_environment == "production" and not promotion_service_account:
+        raise SystemExit("production candidate preparation requires the promotion service account")
     image_uri = f"{region}-docker.pkg.dev/{project}/{repository}/{image_name}"
     candidate_branch = f"release-candidate/{source_sha[:12]}"
     remote_branch = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{candidate_branch}"], cwd=repo).strip()
@@ -106,6 +173,8 @@ def main():
             run(["gcloud", "storage", "cp", source_uri, str(archive_path)], capture=False)
             if hashlib.sha256(archive_path.read_bytes()).hexdigest() != archive_hash:
                 raise SystemExit("reusable source archive does not match the successful build record")
+            if promotion_service_account:
+                ensure_archive_read_access(source_uri, promotion_service_account)
         else:
             archive_bytes = subprocess.run(["git", "archive", "--format=tar", source_sha], cwd=repo,
                                            check=True, capture_output=True, timeout=120).stdout
@@ -120,6 +189,8 @@ def main():
             source_uri = f"gs://{bucket}/{object_name}"
             run(["gcloud", "storage", "cp", "--if-generation-match=0",
                  str(archive_path), source_uri], capture=False)
+            if promotion_service_account:
+                ensure_archive_read_access(source_uri, promotion_service_account)
             substitutions = {
                 "_IMAGE_TAG": tag,
                 "_SOURCE_SHA": source_sha,
@@ -207,9 +278,6 @@ def main():
             "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         validate_candidate_manifest(manifest)
-        candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
-        if candidate_environment not in {"isolated", "production"}:
-            raise SystemExit("candidate environment is not authorized")
         candidate_directory = "candidates" if candidate_environment == "isolated" else "production-candidates"
         candidate_dir = repo / ".release" / candidate_directory
         candidate_dir.mkdir(parents=True, exist_ok=True)

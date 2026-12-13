@@ -22,6 +22,7 @@ on:
       workload_identity_provider: { type: string, required: true }
       prepare_service_account: { type: string, required: true }
       build_service_account: { type: string, required: true }
+      promotion_service_account: { type: string, required: false, default: '' }
       supabase_url: { type: string, required: true }
       supabase_publishable_key: { type: string, required: true }
       expected_supabase_project_id: { type: string, required: true }
@@ -198,6 +199,7 @@ jobs:
           IMAGE_NAME: ${{ inputs.image_name }}
           SOURCE_BUCKET: ${{ inputs.source_bucket }}
           BUILD_SERVICE_ACCOUNT: ${{ inputs.build_service_account }}
+          PROMOTION_SERVICE_ACCOUNT: ${{ inputs.promotion_service_account }}
           SUPABASE_URL: ${{ inputs.supabase_url }}
           SUPABASE_PUBLISHABLE_KEY: ${{ inputs.supabase_publishable_key }}
           EXPECTED_SUPABASE_PROJECT_ID: ${{ inputs.expected_supabase_project_id }}
