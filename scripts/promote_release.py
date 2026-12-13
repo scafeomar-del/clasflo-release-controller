@@ -147,6 +147,7 @@ def verify_production_candidate_only():
             validate_github_only_production_workflow_pins(
                 current_pin_manifest, prepare_workflow, promotion_workflow,
                 promotion_sha=controller_sha,
+                preparation_shas=prep_shas,
                 repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
                 owner_id=os.environ["EXPECTED_OWNER_ID"],
                 actor_id=os.environ["ALLOWED_ACTOR_ID"])

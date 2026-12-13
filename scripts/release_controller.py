@@ -1518,10 +1518,15 @@ def validate_production_candidate_workflow_pins(
 
 def validate_github_only_production_workflow_pins(
         manifest, prepare_workflow, promotion_caller, *, promotion_sha,
-        repository_id, owner_id, actor_id):
+        preparation_shas, repository_id, owner_id, actor_id):
     """Bind a production candidate to a separate push-only merge-approval caller."""
     if not SHA_RE.fullmatch(promotion_sha or ""):
         raise ValueError("production promotion controller SHA is invalid")
+    if (not isinstance(preparation_shas, list) or not preparation_shas
+            or any(not isinstance(value, str) or not SHA_RE.fullmatch(value)
+                   for value in preparation_shas)
+            or len(set(preparation_shas)) != len(preparation_shas)):
+        raise ValueError("production preparation controller allowlist is invalid")
     prepare_refs = re.findall(
         r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
         prepare_workflow)
@@ -1532,9 +1537,15 @@ def validate_github_only_production_workflow_pins(
     caller_refs = re.findall(
         r"clasflo-release-controller/\.github/workflows/promote-production\.yml@([0-9a-f]{40})",
         promotion_caller)
-    if (len(prepare_refs) != 1 or prepare_inputs != prepare_refs
-            or manifest.get("controller_sha") != prepare_refs[0]):
-        raise ValueError("production preparation workflow does not match the manifest preparation controller")
+    if len(prepare_refs) != 1 or prepare_inputs != prepare_refs:
+        raise ValueError("production preparation workflow pins are missing, duplicated, or inconsistent")
+    # The allowlist contains historical candidate pins followed by the active
+    # preparation pin. The candidate keeps its original immutable pin; both
+    # must be explicitly authorized rather than forced to be identical.
+    if manifest.get("controller_sha") not in preparation_shas:
+        raise ValueError("production manifest preparation controller is not in the approved allowlist")
+    if prepare_refs[0] != preparation_shas[-1]:
+        raise ValueError("active production preparation workflow pin does not match the approved allowlist")
     if (promotion_inputs != [promotion_sha] or caller_refs != [promotion_sha]
             or manifest.get("promotion_controller_sha") != promotion_sha):
         raise ValueError("production promotion workflow does not match the manifest promotion controller")
