@@ -106,6 +106,16 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
     if (repository_id != str(expected_repository_id) or repository_id != str(provenance["repository_id"])
             or actor_id != str(expected_actor_id) or actor_id != str(provenance["actor_id"])):
         raise ValueError("production rehearsal run repository or actor is not trusted")
+    if repo_root is None:
+        raise ValueError("production rehearsal provenance cannot be checked without the candidate repository")
+    try:
+        provider_source = _git(repo_root, "show", f"{provenance['head_sha']}:{REHEARSAL_WORKFLOW}")
+        candidate_provider = _git(repo_root, "show", f"{candidate_sha}:{REHEARSAL_WORKFLOW}")
+        _git(repo_root, "merge-base", "--is-ancestor", provenance["head_sha"], candidate_sha)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("trusted production rehearsal workflow source is unavailable") from exc
+    if hashlib.sha256(provider_source).digest() != hashlib.sha256(candidate_provider).digest():
+        raise ValueError("production rehearsal workflow changed after its authenticated run")
     artifacts = _github_get_json(
         f"{api}/repos/{repo_full_name}/actions/runs/{provenance['run_id']}/artifacts?per_page=100",
         github_token).get("artifacts", [])
@@ -252,13 +262,3 @@ def main():
         expected_ledger_sha256=args.ledger_sha256, changes=changes,
         repo_root=root, github_token=os.environ.get("GH_TOKEN"),
         repo_full_name=os.environ.get("GITHUB_REPOSITORY"),
-        expected_repository_id=args.repository_id,
-        expected_actor_id=args.actor_id)
-    print(json.dumps(validated, sort_keys=True, separators=(",", ":")))
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as error:
-        raise SystemExit(f"Production migration evidence rejected safely: {error}") from error
