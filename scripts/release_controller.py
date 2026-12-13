@@ -1314,6 +1314,9 @@ def validate_production_candidate_workflow_pins(
     release_preparation_pins = re.findall(
         r"""^\s+PREPARATION_CONTROLLER_SHAS_JSON: '\["([0-9a-f]{40})"\]'$""",
         release_workflow, re.MULTILINE)
+    release_checkout_pins = re.findall(
+        r"(?m)^[ \t]*repository: scafeomar-del/clasflo-release-controller[ \t]*\n"
+        r"[ \t]*ref: ([0-9a-f]{40})[ \t]*$", release_workflow)
     if (len(prepare_refs) != 1 or len(prepare_inputs) != 1
             or prepare_refs[0] != prepare_inputs[0]
             or manifest.get("controller_sha") != prepare_refs[0]):
@@ -1331,8 +1334,10 @@ def validate_production_candidate_workflow_pins(
         and SHA_RE.fullmatch(executing_controller_sha)
         and release_pins == [executing_controller_sha]
     )
+    expected_release_pin = executing_controller_sha if handoff else promotion_inputs[0]
     if (release_preparation_pins != [prepare_refs[0]]
-            or (release_pins != promotion_inputs and not handoff)):
+            or release_pins != [expected_release_pin]
+            or release_checkout_pins != [expected_release_pin]):
         raise ValueError("production release workflow does not match the manifest controller pins")
     if not re.search(r"^\s+candidate_environment: production\s*$", prepare_workflow, re.MULTILINE):
         raise ValueError("production preparation workflow is not using the production candidate namespace")
