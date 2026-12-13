@@ -213,3 +213,9 @@ class ProductionEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authenticated GitHub access"):
             validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
                 candidate_sha=CANDIDATE, expected_project_ref=PROJECT,
+                expected_fingerprint_sha256=FINGERPRINT, expected_ledger_sha256=LEDGER,
+                changes=CHANGES, now=NOW)
+
+
+if __name__ == "__main__":
+    unittest.main()
