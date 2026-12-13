@@ -1962,6 +1962,11 @@ on:
         candidate_dir = self.root / ".release/production-candidates"
         candidate_dir.mkdir(parents=True)
         (candidate_dir / f"{source}.json").write_text("{}\n", encoding="utf-8")
+        recovery_record = {"format": "clasflo-production-recovery/v1", "source_sha": source}
+        recovery_dir = self.root / ".release/production-recoveries"
+        recovery_dir.mkdir(parents=True)
+        (recovery_dir / f"{source}.json").write_text(
+            json.dumps(recovery_record) + "\n", encoding="utf-8")
         prep_file.write_text(
             prep_file.read_text(encoding="utf-8").replace(f"prepare.yml@{prep}", f"prepare.yml@{new}")
             .replace(f"controller_sha: {prep}", f"controller_sha: {new}")
@@ -1983,7 +1988,8 @@ on:
         verify_production_recovery_freshness(
             source, source_base, recovery_base, self.root,
             original_controller_sha=old, current_controller_sha=new,
-            original_preparation_controller_sha=prep)
+            original_preparation_controller_sha=prep,
+            recovery_record=recovery_record)
 
         self.git("reset", "--hard", recovery_base)
         prep_file.write_text(
@@ -1996,7 +2002,8 @@ on:
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
                 self.root, original_controller_sha=old, current_controller_sha=new,
-                original_preparation_controller_sha=prep)
+                original_preparation_controller_sha=prep,
+                recovery_record=recovery_record)
 
         self.git("reset", "--hard", recovery_base)
         caller_file.write_text(
@@ -2010,7 +2017,8 @@ on:
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
                 self.root, original_controller_sha=old, current_controller_sha=new,
-                original_preparation_controller_sha=prep)
+                original_preparation_controller_sha=prep,
+                recovery_record=recovery_record)
 
         self.git("reset", "--hard", recovery_base)
         caller_file.write_text(caller_file.read_text(encoding="utf-8") + "# unrelated workflow change\n",
@@ -2021,7 +2029,8 @@ on:
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
                 self.root, original_controller_sha=old, current_controller_sha=new,
-                original_preparation_controller_sha=prep)
+                original_preparation_controller_sha=prep,
+                recovery_record=recovery_record)
 
         self.git("reset", "--hard", recovery_base)
         runtime_file.write_text("release runtime modified after candidate approval\n", encoding="utf-8")
@@ -2031,7 +2040,21 @@ on:
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
                 self.root, original_controller_sha=old, current_controller_sha=new,
-                original_preparation_controller_sha=prep)
+                original_preparation_controller_sha=prep,
+                recovery_record=recovery_record)
+
+        self.git("reset", "--hard", recovery_base)
+        (recovery_dir / f"{source}.json").write_text(
+            json.dumps({**recovery_record, "image_digest": "sha256:" + "0" * 64}) + "\n",
+            encoding="utf-8")
+        self.git("add", recovery_dir / f"{source}.json")
+        self.git("commit", "-m", "alter previously approved recovery metadata")
+        with self.assertRaisesRegex(ValueError, "metadata changed after its approved candidate"):
+            verify_production_recovery_freshness(
+                source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                self.root, original_controller_sha=old, current_controller_sha=new,
+                original_preparation_controller_sha=prep,
+                recovery_record=recovery_record)
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
         candidate_sha = "a" * 40

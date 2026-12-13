@@ -1114,7 +1114,8 @@ def validate_production_recovery_manifest(recovery, manifest, *, candidate_commi
 def verify_production_recovery_freshness(source_sha, original_base_sha, recovery_base_sha,
                                          repo_root, *, original_controller_sha,
                                          current_controller_sha,
-                                         original_preparation_controller_sha):
+                                         original_preparation_controller_sha,
+                                         recovery_record):
     """Permit only the original candidate record and narrowly reviewed workflow pin/trigger updates."""
     verify_commit_range(original_base_sha, recovery_base_sha, repo_root)
     verify_freshness(source_sha, original_base_sha, repo_root,
@@ -1122,7 +1123,18 @@ def verify_production_recovery_freshness(source_sha, original_base_sha, recovery
     changed = run_git(repo_root, "diff", "--name-only", original_base_sha,
                       recovery_base_sha).stdout.decode().splitlines()
     for path in changed:
-        if (path.startswith(".release/production-candidates/") and path.endswith(".json")):
+        candidate_metadata_path = f".release/production-candidates/{source_sha}.json"
+        if path == candidate_metadata_path:
+            continue
+        recovery_metadata_path = f".release/production-recoveries/{source_sha}.json"
+        if path == recovery_metadata_path:
+            try:
+                prior_record = json.loads(run_git(
+                    repo_root, "show", f"{recovery_base_sha}:{path}").stdout.decode())
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ValueError("production recovery metadata in main is invalid") from exc
+            if prior_record != recovery_record:
+                raise ValueError("production recovery metadata changed after its approved candidate")
             continue
         if path in PRODUCTION_RECOVERY_SUPPORT_PATHS:
             # These test/validation files are outside the application image and

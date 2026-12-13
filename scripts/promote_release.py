@@ -125,7 +125,8 @@ def verify_production_candidate_only():
                 source_sha, candidate_parent, parent, ".",
                 original_controller_sha=manifest["promotion_controller_sha"],
                 current_controller_sha=controller_sha,
-                original_preparation_controller_sha=manifest["controller_sha"])
+                original_preparation_controller_sha=manifest["controller_sha"],
+                recovery_record=recovery)
         else:
             raise ValueError("production promotion commit must contain exactly one candidate or recovery record")
     except ValueError as exc:
