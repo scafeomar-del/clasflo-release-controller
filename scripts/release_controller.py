@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -195,7 +196,8 @@ def verified_source_file_sha256(commit_sha, path, repo_root, token, repo_full_na
 
 def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
                  github_token=None, repo_full_name=None, *,
-                 expected_repository_id=None, expected_actor_id=None):
+                 expected_repository_id=None, expected_actor_id=None,
+                 trusted_production_baseline=None):
     try:
         changes = migration_changes(baseline_sha, candidate_sha, repo_root)
         if not changes:
@@ -214,6 +216,8 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
             github_token=github_token, repo_full_name=repo_full_name,
             expected_repository_id=expected_repository_id,
             expected_actor_id=expected_actor_id,
+            baseline_sha=baseline_sha,
+            trusted_production_baseline=trusted_production_baseline,
         )
         return {"compatible": True, "baseline_sha": baseline_sha,
                 "candidate_sha": candidate_sha, "migration_changes": changes,
@@ -222,6 +226,23 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
         import sys
         print(f"Schema evidence verification failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise
+
+
+def configured_production_baseline(env=None):
+    """Load the protected project and baseline hashes for production checks."""
+    env = os.environ if env is None else env
+    if env.get("CANDIDATE_ENVIRONMENT", "isolated") != "production":
+        return None
+    values = {
+        "project_ref": env.get("TRUSTED_PRODUCTION_PROJECT_REF", ""),
+        "schema_fingerprint_sha256": env.get("TRUSTED_PRODUCTION_SCHEMA_FINGERPRINT_SHA256", ""),
+        "migration_ledger_sha256": env.get("TRUSTED_PRODUCTION_MIGRATION_LEDGER_SHA256", ""),
+    }
+    if (not values["project_ref"]
+            or not HEX_RE.fullmatch(values["schema_fingerprint_sha256"])
+            or not HEX_RE.fullmatch(values["migration_ledger_sha256"])):
+        raise ValueError("trusted production schema baseline variables are missing or invalid")
+    return values
 
 
 def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
@@ -317,7 +338,8 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
 
 
 def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_name,
-                             expected_repository_id, expected_actor_id):
+                             expected_repository_id, expected_actor_id,
+                             trusted_production_baseline=None):
     """Reauthenticate the migration test artifact and hashes immediately before promotion."""
     validate_candidate_manifest(manifest)
     baseline = manifest["schema_baseline_sha"]
@@ -326,7 +348,8 @@ def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_nam
     actual = schema_check(baseline, candidate, repo_root, evidence,
                           github_token=github_token, repo_full_name=repo_full_name,
                           expected_repository_id=expected_repository_id,
-                          expected_actor_id=expected_actor_id)
+                          expected_actor_id=expected_actor_id,
+                          trusted_production_baseline=trusted_production_baseline)
     validate_schema_result(actual, baseline, candidate, evidence)
     if actual != manifest["schema"]:
         raise ValueError("candidate schema evidence does not match the exact approved source")
@@ -575,7 +598,8 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
 
 def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
                            github_token=None, repo_full_name=None, *,
-                           expected_repository_id=None, expected_actor_id=None):
+                           expected_repository_id=None, expected_actor_id=None,
+                           baseline_sha=None, trusted_production_baseline=None):
     if not isinstance(evidence, dict) or evidence.get("independent_verification") is not True:
         raise ValueError("schema changes need independently verified migration evidence")
     evidence_source_sha = evidence.get("candidate_sha")
@@ -631,6 +655,24 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
         evidence, github_token, repo_full_name, expected_hashes,
         expected_repository_id=expected_repository_id,
         expected_actor_id=expected_actor_id)
+    if trusted_production_baseline is not None:
+        from production_evidence import validate_production_evidence
+        production = evidence.get("production_compatible_rehearsal")
+        expected_changes = [
+            {"status": change["status"], "path": change["path"],
+             "sha256": candidate_file_sha256(candidate_sha, change["path"], repo_root)}
+            for change in changes
+        ]
+        validate_production_evidence(
+            production, baseline_sha=baseline_sha, candidate_sha=candidate_sha,
+            expected_project_ref=trusted_production_baseline.get("project_ref"),
+            expected_fingerprint_sha256=trusted_production_baseline.get("schema_fingerprint_sha256"),
+            expected_ledger_sha256=trusted_production_baseline.get("migration_ledger_sha256"),
+            changes=expected_changes, repo_root=repo_root,
+            github_token=github_token, repo_full_name=repo_full_name,
+            expected_repository_id=expected_repository_id,
+            expected_actor_id=expected_actor_id,
+        )
     return verified
 
 def verify_build_record(build, *, build_id, image_uri, digest, source_sha,
