@@ -178,6 +178,8 @@ on:
       confirm_cutover:
   CONTROLLER_SHA: {promotion_controller}
   PREPARATION_CONTROLLER_SHAS_JSON: '["{preparation_controller}"]'
+  repository: scafeomar-del/clasflo-release-controller
+  ref: {promotion_controller}
   candidate_source_sha: source
   candidate_manifest_commit_sha: merge
   environment: clasflo-production
@@ -195,6 +197,9 @@ on:
         with self.assertRaisesRegex(ValueError, "controller pins"):
             validate_production_candidate_workflow_pins(
                 manifest, prepare, release.replace(preparation_controller, "3" * 40, 1))
+        with self.assertRaisesRegex(ValueError, "controller pins"):
+            validate_production_candidate_workflow_pins(
+                manifest, prepare, release.replace(promotion_controller, "4" * 40, 1))
         with self.assertRaisesRegex(ValueError, "manifest commit input"):
             validate_production_candidate_workflow_pins(
                 manifest, prepare, f"  CONTROLLER_SHA: {promotion_controller}\n"
