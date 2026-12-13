@@ -52,12 +52,19 @@ from release_controller import (
     find_resumable_candidate_url,
     validate_health_probe_token,
 )
-from prepare_release import cloud_build_options, discover_candidate_schema_evidence
+from prepare_release import (cloud_build_options, discover_candidate_schema_evidence,
+                             ensure_archive_read_access)
 import promote_release
 from create_candidate_pr import run as candidate_run
 
 
 class PrepareWorkflowPermissionTests(unittest.TestCase):
+    def test_prepare_workflow_passes_promotion_identity_to_archive_acl_step(self):
+        workflow = (Path(__file__).resolve().parent.parent /
+                    ".github/workflows/prepare.yml").read_text(encoding="utf-8")
+        self.assertIn("promotion_service_account: { type: string, required: false, default: '' }", workflow)
+        self.assertIn("PROMOTION_SERVICE_ACCOUNT: ${{ inputs.promotion_service_account }}", workflow)
+
     def test_evidence_discovery_jobs_can_read_actions_and_pull_requests(self):
         workflow = (Path(__file__).resolve().parent.parent /
                     ".github/workflows/prepare.yml").read_text(encoding="utf-8")
@@ -86,6 +93,112 @@ class PrepareWorkflowPermissionTests(unittest.TestCase):
             "a" * 40, repo, "read-token", "owner/repo",
             expected_repository_id="1222379658", expected_actor_id="279347726",
         )
+
+
+class SourceArchiveAclTests(unittest.TestCase):
+    SOURCE_URI = "gs://clasflo-source/release-candidates/" + "a" * 40 + "/candidate.tar.gz"
+    PROMOTER = "clasflo-github-release@clasflo-production-20261128.iam.gserviceaccount.com"
+    EXISTING_ACL = [
+        {"entity": "project-owners-123", "role": "OWNER"},
+        {"entity": "user-clasflo-candidate-prep@clasflo-production-20261128.iam.gserviceaccount.com",
+         "role": "OWNER"},
+    ]
+
+    def _runner(self, metadata_sequence):
+        calls = []
+        sequence = iter(metadata_sequence)
+
+        def fake_run(args, **kwargs):
+            calls.append((args, kwargs))
+            if args[:4] == ["gcloud", "storage", "objects", "describe"]:
+                return json.dumps(next(sequence))
+            return ""
+
+        return fake_run, calls
+
+    def test_grants_only_exact_object_reader_and_verifies_generation_and_acl(self):
+        original = {"generation": "1797163741202242", "metageneration": "1",
+                    "acl": self.EXISTING_ACL}
+        after = {"generation": "1797163741202242", "metageneration": "2",
+                 "acl": self.EXISTING_ACL + [
+                     {"entity": "user-" + self.PROMOTER, "role": "READER"}]}
+        fake_run, calls = self._runner([original, after])
+
+        result = ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+
+        self.assertEqual(result, {"generation": "1797163741202242", "access": "granted-and-verified"})
+        self.assertEqual(len(calls), 3)
+        update_args = calls[1][0]
+        self.assertEqual(update_args[:5], [
+            "gcloud", "storage", "objects", "update", self.SOURCE_URI,
+        ])
+        self.assertIn("--add-acl-grant=entity=user-" + self.PROMOTER + ",role=READER", update_args)
+        self.assertIn("--if-generation-match=1797163741202242", update_args)
+        self.assertIn("--if-metageneration-match=1", update_args)
+        self.assertEqual(update_args[-1], "--quiet")
+        self.assertNotIn("gs://clasflo-source/**", update_args)
+        self.assertNotIn("gcloud storage buckets", " ".join(update_args))
+
+    def test_existing_exact_reader_grant_is_idempotent(self):
+        metadata = {"generation": "9", "metageneration": "2",
+                    "acl": self.EXISTING_ACL + [
+                        {"entity": "user-" + self.PROMOTER, "role": "READER"}]}
+        fake_run, calls = self._runner([metadata])
+
+        result = ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+
+        self.assertEqual(result, {"generation": "9", "access": "already-present"})
+        self.assertEqual(len(calls), 1)
+
+    def test_rejects_wildcards_invalid_identity_and_broader_existing_grant(self):
+        with self.assertRaisesRegex(ValueError, "exact Cloud Storage object"):
+            ensure_archive_read_access("gs://bucket/**", self.PROMOTER, run=lambda *a, **k: "")
+        with self.assertRaisesRegex(ValueError, "exact service account email"):
+            ensure_archive_read_access(self.SOURCE_URI, "allUsers", run=lambda *a, **k: "")
+        metadata = {"generation": "9", "metageneration": "2",
+                    "acl": [{"entity": "user-" + self.PROMOTER, "role": "OWNER"}]}
+        fake_run, calls = self._runner([metadata])
+        with self.assertRaisesRegex(ValueError, "broader than the required"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+        self.assertEqual(len(calls), 1, "broader existing access must fail without mutation")
+
+        public_acl = {"generation": "9", "metageneration": "2",
+                      "acl": self.EXISTING_ACL + [
+                          {"entity": "allUsers", "role": "READER"}]}
+        fake_run, calls = self._runner([public_acl])
+        with self.assertRaisesRegex(ValueError, "public ACL"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+        self.assertEqual(len(calls), 1, "public source archives must fail without mutation")
+
+    def test_fails_if_generation_changes_or_reader_grant_is_not_visible(self):
+        original = {"generation": "9", "metageneration": "2", "acl": self.EXISTING_ACL}
+        changed = {"generation": "10", "metageneration": "3", "acl": self.EXISTING_ACL}
+        fake_run, _ = self._runner([original, changed])
+        with self.assertRaisesRegex(ValueError, "changed while"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+
+        missing_grant = {"generation": "9", "metageneration": "3", "acl": self.EXISTING_ACL}
+        fake_run, _ = self._runner([original, missing_grant])
+        with self.assertRaisesRegex(ValueError, "did not become active"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+
+    def test_does_not_drop_existing_acl_entries(self):
+        original = {"generation": "9", "metageneration": "2", "acl": self.EXISTING_ACL}
+        after = {"generation": "9", "metageneration": "3",
+                 "acl": [{"entity": "user-" + self.PROMOTER, "role": "READER"}]}
+        fake_run, _ = self._runner([original, after])
+        with self.assertRaisesRegex(ValueError, "changed beyond the exact reader grant"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
+
+    def test_rejects_unrelated_acl_added_during_update(self):
+        original = {"generation": "9", "metageneration": "2", "acl": self.EXISTING_ACL}
+        after = {"generation": "9", "metageneration": "3", "acl": self.EXISTING_ACL + [
+            {"entity": "user-" + self.PROMOTER, "role": "READER"},
+            {"entity": "allAuthenticatedUsers", "role": "READER"},
+        ]}
+        fake_run, _ = self._runner([original, after])
+        with self.assertRaisesRegex(ValueError, "changed beyond the exact reader grant"):
+            ensure_archive_read_access(self.SOURCE_URI, self.PROMOTER, run=fake_run)
 
 MIGRATION = "supabase/migrations/20990101000000_trial.sql"
 SQL = b"create table public.trial (id uuid primary key);\n"
