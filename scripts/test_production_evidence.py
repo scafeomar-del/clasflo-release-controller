@@ -16,7 +16,8 @@ PROJECT = "production-project-ref"
 FINGERPRINT = "c" * 64
 LEDGER = "d" * 64
 MIGRATION = "supabase/migrations/20990101000000_example.sql"
-SQL_HASH = "e" * 64
+SQL_BYTES = b"select 1;\n"
+SQL_HASH = hashlib.sha256(SQL_BYTES).hexdigest()
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 CHANGES = [{"status": "A", "path": MIGRATION, "sha256": SQL_HASH}]
 RUN_ID, ARTIFACT_ID, WORKFLOW_ID = 5001, 7001, 9001
@@ -77,14 +78,21 @@ def github_json(url, _token, payload=None):
 
 
 class ProductionEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def fake_git(_root, *args):
+        if args[0] == "merge-base":
+            return b""
+        return SQL_BYTES if args[-1].endswith(".sql") else b"trusted rehearsal workflow\n"
+
     def validate(self, evidence, payload=None):
         payload = artifact_zip() if payload is None else payload
         with patch("production_evidence._github_get_json", side_effect=lambda url, token: github_json(url, token, payload)), \
-             patch("production_evidence._github_get_bytes", return_value=payload):
+             patch("production_evidence._github_get_bytes", return_value=payload), \
+             patch("production_evidence._git", side_effect=self.fake_git):
             return validate_production_evidence(
                 evidence, baseline_sha=BASELINE, candidate_sha=CANDIDATE,
                 expected_project_ref=PROJECT, expected_fingerprint_sha256=FINGERPRINT,
-                expected_ledger_sha256=LEDGER, changes=CHANGES, now=NOW,
+                expected_ledger_sha256=LEDGER, changes=CHANGES, now=NOW, repo_root="synthetic",
                 github_token="read-only-test-token", repo_full_name="org/repo",
                 expected_repository_id=REPO_ID, expected_actor_id=ACTOR_ID)
 
@@ -128,11 +136,12 @@ class ProductionEvidenceTests(unittest.TestCase):
         evidence = valid_evidence()
         evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
         with patch("production_evidence._github_get_json", side_effect=lambda url, token: github_json(url, token, artifact_zip(manifest))), \
-             patch("production_evidence._github_get_bytes", return_value=artifact_zip(manifest)):
+             patch("production_evidence._github_get_bytes", return_value=artifact_zip(manifest)), \
+             patch("production_evidence._git", side_effect=self.fake_git):
             with self.assertRaisesRegex(ValueError, "rehearsal evidence is stale"):
                 validate_production_evidence(evidence, baseline_sha=BASELINE, candidate_sha=CANDIDATE,
                     expected_project_ref=PROJECT, expected_fingerprint_sha256=FINGERPRINT,
-                    expected_ledger_sha256=LEDGER, changes=CHANGES, now=NOW,
+                    expected_ledger_sha256=LEDGER, changes=CHANGES, now=NOW, repo_root="synthetic",
                     github_token="token", repo_full_name="org/repo",
                     expected_repository_id=REPO_ID, expected_actor_id=ACTOR_ID)
 
@@ -158,26 +167,29 @@ class ProductionEvidenceTests(unittest.TestCase):
                 return result
             with patch("production_evidence._github_get_json", side_effect=bad_json), \
                  patch("production_evidence._github_get_bytes", return_value=artifact_zip()), \
+                 patch("production_evidence._git", side_effect=self.fake_git), \
                  self.subTest(key=key), self.assertRaises(ValueError):
                 validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
                     candidate_sha=CANDIDATE, expected_project_ref=PROJECT,
                     expected_fingerprint_sha256=FINGERPRINT, expected_ledger_sha256=LEDGER,
-                    changes=CHANGES, now=NOW, github_token="token", repo_full_name="org/repo",
+                    changes=CHANGES, now=NOW, repo_root="synthetic", github_token="token", repo_full_name="org/repo",
                     expected_repository_id=REPO_ID, expected_actor_id=ACTOR_ID)
         with patch("production_evidence._github_get_json", side_effect=github_json), \
              patch("production_evidence._github_get_bytes", return_value=b"tampered"), \
+             patch("production_evidence._git", side_effect=self.fake_git), \
              self.assertRaisesRegex(ValueError, "digest does not match"):
             validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
                 candidate_sha=CANDIDATE, expected_project_ref=PROJECT,
                 expected_fingerprint_sha256=FINGERPRINT, expected_ledger_sha256=LEDGER,
-                changes=CHANGES, now=NOW, github_token="token", repo_full_name="org/repo",
+                changes=CHANGES, now=NOW, repo_root="synthetic", github_token="token", repo_full_name="org/repo",
                 expected_repository_id=REPO_ID, expected_actor_id=ACTOR_ID)
 
     def test_rejects_migration_path_or_hash_drift_and_no_credentials(self):
         manifest = rehearsal_manifest(); manifest["migrations"] = []
         evidence = valid_evidence()
         evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
-        with self.assertRaisesRegex(ValueError, "paths or hashes"):
+        with patch("production_evidence._git", side_effect=self.fake_git), \
+             self.assertRaisesRegex(ValueError, "paths or hashes"):
             self.validate(evidence, artifact_zip(manifest))
         with self.assertRaisesRegex(ValueError, "authenticated GitHub access"):
             validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
