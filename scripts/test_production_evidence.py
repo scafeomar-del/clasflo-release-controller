@@ -112,6 +112,25 @@ class ProductionEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source-replay-only"):
             self.validate(evidence)
 
+    def test_rejects_provider_workflow_code_drift_after_authenticated_run(self):
+        def changed_provider(root, *args):
+            if args[0] == "merge-base":
+                return b""
+            target = args[-1]
+            if target.endswith(".sql"):
+                return SQL_BYTES
+            return b"run-time workflow source" if target.startswith(f"{RUN_SHA}:") else b"candidate workflow source"
+        with patch("production_evidence._github_get_json", side_effect=github_json), \
+             patch("production_evidence._github_get_bytes", return_value=artifact_zip()), \
+             patch("production_evidence._git", side_effect=changed_provider), \
+             self.assertRaisesRegex(ValueError, "workflow changed"):
+            validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
+                candidate_sha=CANDIDATE, expected_project_ref=PROJECT,
+                expected_fingerprint_sha256=FINGERPRINT, expected_ledger_sha256=LEDGER,
+                changes=CHANGES, now=NOW, repo_root="synthetic", github_token="token",
+                repo_full_name="org/repo", expected_repository_id=REPO_ID,
+                expected_actor_id=ACTOR_ID)
+
     def test_rejects_mismatched_baseline_fingerprint_ledger_project_and_candidate(self):
         variants = [
             ("schema_fingerprint_sha256", "0" * 64, "fingerprint or migration ledger"),
@@ -194,9 +213,3 @@ class ProductionEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authenticated GitHub access"):
             validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,
                 candidate_sha=CANDIDATE, expected_project_ref=PROJECT,
-                expected_fingerprint_sha256=FINGERPRINT, expected_ledger_sha256=LEDGER,
-                changes=CHANGES, now=NOW)
-
-
-if __name__ == "__main__":
-    unittest.main()
