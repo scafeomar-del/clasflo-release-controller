@@ -10,7 +10,7 @@ import sys
 
 from release_controller import (validate_candidate_manifest, reject_duplicate_candidate,
                                validate_candidate_workflow_pins,
-                               validate_production_candidate_workflow_pins,
+                               validate_github_only_production_workflow_pins,
                                verify_freshness)
 
 
@@ -81,14 +81,20 @@ def main():
         promoter_path = ".github/workflows/promote-release-candidate.yml"
     else:
         prepare_path = ".github/workflows/prepare-production-release-candidate.yml"
-        promoter_path = ".github/workflows/clasflo-cloud-run-release.yml"
+        promoter_path = ".github/workflows/promote-production-release.yml"
     prepare = run(["git", "show", f"{main_sha}:{prepare_path}"], cwd=repo)
     promoter = run(["git", "show", f"{main_sha}:{promoter_path}"], cwd=repo)
     try:
         if candidate_environment == "isolated":
             validate_candidate_workflow_pins(manifest, prepare, promoter)
         else:
-            validate_production_candidate_workflow_pins(manifest, prepare, promoter)
+            validate_github_only_production_workflow_pins(
+                manifest, prepare, promoter,
+                promotion_sha=manifest["promotion_controller_sha"],
+                repository_id=os.environ["ALLOWED_REPOSITORY_ID"],
+                owner_id=os.environ["ALLOWED_OWNER_ID"],
+                actor_id=os.environ["ALLOWED_ACTOR_ID"],
+            )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -103,8 +109,9 @@ def main():
         "This candidate requires an explicit human merge to authorize isolated promotion. "
         "Automation cannot authorize this candidate; the controller verifies the human merger ID."
         if candidate_environment == "isolated" else
-        "This manifest is a production candidate approval record only. Merging it does not deploy. "
-        "Production promotion still requires the separate guarded production release workflow."
+        "This manifest contains only the verified production release metadata. Your personal merge "
+        "is the production deployment approval and starts the pinned GitHub-only promotion workflow. "
+        "Do not merge unless you intend to release."
     )
     body = (approval_text + "\n\n"
             f"Source: `{source_sha}`\nImage: `{manifest['image_uri']}@{manifest['image_digest']}`\n"

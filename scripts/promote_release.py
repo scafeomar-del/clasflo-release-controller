@@ -19,8 +19,11 @@ from release_controller import (reverify_manifest_schema, validate_candidate_man
                                reject_duplicate_candidate, select_build_record,
                                validate_candidate_pr_paths, validate_recovery_pr_paths,
                                validate_recovery_manifest, validate_current_promotion_workflow,
+                               validate_production_recovery_pr_paths,
+                               validate_production_recovery_manifest,
                                verify_recovery_freshness, validate_candidate_workflow_pins,
                                fetch_merged_pr_for_commit, verify_manifest_controller_pins,
+                               verify_production_recovery_freshness,
                                has_preconfigured_service_invoker, find_resumable_candidate_url,
                                validate_health_probe_token,
                                validate_production_candidate_workflow_pins,
@@ -46,9 +49,9 @@ def verify_production_candidate_only():
     repo_name = os.environ["GITHUB_TOKEN_CONTEXT_REPOSITORY"]
     current_main_sha = os.environ["GITHUB_SHA"]
     commit = os.environ.get("EXPECTED_CANDIDATE_MANIFEST_COMMIT_SHA", "")
-    source_sha = os.environ.get("EXPECTED_CANDIDATE_SOURCE_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", source_sha) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise SystemExit("exact production candidate source and manifest merge SHAs are required")
+    source_sha = ""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit("exact production promotion commit SHA is required")
     controller_sha = os.environ.get("CONTROLLER_SHA", "")
     controller_root = pathlib.Path(__file__).resolve().parent.parent
     actual_controller_sha = subprocess.check_output(
@@ -56,42 +59,83 @@ def verify_production_candidate_only():
     if not re.fullmatch(r"[0-9a-f]{40}", controller_sha) or controller_sha != actual_controller_sha:
         raise SystemExit("production workflow controller pin does not match the executing controller revision")
     try:
-        run(["git", "merge-base", "--is-ancestor", commit, current_main_sha])
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit("the approved production manifest is not an ancestor of current main") from exc
-    try:
-        pr = fetch_merged_pr_for_commit(
-            repo_name, commit, lambda api_path: json.loads(run(["gh", "api", api_path])))
+        parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
+        changed = run(["git", "diff", "--name-only", f"{parent}", commit]).splitlines()
+        candidate_paths = [path for path in changed
+                           if path.startswith(".release/production-candidates/") and path.endswith(".json")]
+        recovery_paths = [path for path in changed
+                          if path.startswith(".release/production-recoveries/") and path.endswith(".json")]
+        gh_api = lambda api_path: json.loads(run(["gh", "api", api_path]))
+        recovery_pr = None
+        if len(candidate_paths) == 1 and not recovery_paths:
+            manifest_path = candidate_paths[0]
+            candidate_commit = commit
+            candidate_pr = fetch_merged_pr_for_commit(repo_name, candidate_commit, gh_api)
+            candidate_parent = parent
+            manifest_raw = run(["git", "show", f"{candidate_commit}:{manifest_path}"])
+            manifest = json.loads(manifest_raw)
+            validate_candidate_manifest(manifest)
+            source_sha = manifest["source_sha"]
+            validate_candidate_pr_paths(changed, source_sha, environment="production")
+            if manifest["source_sha"] != source_sha or candidate_parent != source_sha:
+                raise ValueError("production candidate merge does not immediately follow its exact source SHA")
+            verify_human_authorization(
+                candidate_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                commit_sha=candidate_commit, source_sha=candidate_parent)
+            verify_freshness(manifest["source_sha"], current_main_sha, repo_root=".",
+                             approved_controller_sha=manifest["promotion_controller_sha"],
+                             approved_preparation_controller_sha=manifest["controller_sha"],
+                             candidate_manifest_commit_sha=candidate_commit,
+                             current_controller_sha=controller_sha)
+            recovery = False
+        elif len(recovery_paths) == 1 and not candidate_paths:
+            recovery_path = recovery_paths[0]
+            recovery = json.loads(run(["git", "show", f"{commit}:{recovery_path}"]))
+            source_sha = recovery.get("source_sha", "")
+            validate_production_recovery_pr_paths(changed, source_sha)
+            candidate_commit = recovery.get("candidate_manifest_commit", "")
+            candidate_pr = fetch_merged_pr_for_commit(repo_name, candidate_commit, gh_api)
+            recovery_pr = fetch_merged_pr_for_commit(repo_name, commit, gh_api)
+            candidate_parent = run(["git", "rev-parse", f"{candidate_commit}^1"]).strip()
+            candidate_changed = run(["git", "diff", "--name-only",
+                                     f"{candidate_parent}", candidate_commit]).splitlines()
+            manifest_path = validate_candidate_pr_paths(
+                candidate_changed, source_sha, environment="production")
+            manifest_raw = run(["git", "show", f"{candidate_commit}:{manifest_path}"])
+            manifest = json.loads(manifest_raw)
+            validate_candidate_manifest(manifest)
+            if candidate_parent != source_sha:
+                raise ValueError("original production candidate is not bound to its exact source parent")
+            verify_human_authorization(
+                candidate_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                commit_sha=candidate_commit, source_sha=candidate_parent)
+            verify_human_authorization(
+                recovery_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+                commit_sha=commit, source_sha=parent)
+            manifest_hash = hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+            validate_production_recovery_manifest(
+                recovery, manifest, candidate_commit=candidate_commit,
+                candidate_manifest_sha256=manifest_hash, candidate_pr=candidate_pr)
+            current_manifest = run(["git", "show", f"{parent}:{manifest_path}"])
+            if hashlib.sha256(current_manifest.encode("utf-8")).hexdigest() != manifest_hash:
+                raise ValueError("original production candidate manifest changed after its approval")
+            verify_freshness(source_sha, candidate_parent, repo_root=".",
+                             approved_controller_sha=manifest["promotion_controller_sha"])
+            verify_production_recovery_freshness(
+                source_sha, candidate_parent, parent, ".",
+                original_controller_sha=manifest["promotion_controller_sha"],
+                current_controller_sha=controller_sha)
+        else:
+            raise ValueError("production promotion commit must contain exactly one candidate or recovery record")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    changed = run(["git", "diff", "--name-only", f"{commit}^1", commit]).splitlines()
-    try:
-        manifest_path = validate_candidate_pr_paths(
-            changed, source_sha, environment="production")
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    manifest = json.loads(run(["git", "show", f"{commit}:{manifest_path}"]))
-    validate_candidate_manifest(manifest)
-    candidate_parent = run(["git", "rev-parse", f"{commit}^1"]).strip()
-    try:
-        verify_human_authorization(
-            pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
-            commit_sha=commit, source_sha=candidate_parent)
-        verify_freshness(manifest["source_sha"], current_main_sha, repo_root=".",
-                         approved_controller_sha=manifest["promotion_controller_sha"],
-                         approved_preparation_controller_sha=manifest["controller_sha"],
-                         candidate_manifest_commit_sha=commit,
-                         current_controller_sha=controller_sha)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
+
     if manifest["source_sha"] != source_sha:
-        raise SystemExit("production candidate manifest source SHA does not match approval")
-    current_manifest = run(["git", "show", f"{current_main_sha}:{manifest_path}"])
-    if hashlib.sha256(current_manifest.encode("utf-8")).hexdigest() != hashlib.sha256(
-            run(["git", "show", f"{commit}:{manifest_path}"]).encode("utf-8")).hexdigest():
-        raise SystemExit("approved production manifest changed after its human approval")
+        raise SystemExit("production candidate manifest source SHA does not match the human approval")
     try:
         prep_shas = json.loads(os.environ["PREPARATION_CONTROLLER_SHAS_JSON"])
+        current_pin_manifest = dict(manifest)
+        current_pin_manifest["promotion_controller_sha"] = controller_sha
         verify_manifest_controller_pins(
             manifest, preparation_shas=prep_shas,
             approved_promotion_shas=[manifest["promotion_controller_sha"], controller_sha])
@@ -100,7 +144,7 @@ def verify_production_candidate_only():
             promotion_workflow = run([
                 "git", "show", f"{current_main_sha}:.github/workflows/promote-production-release.yml"])
             validate_github_only_production_workflow_pins(
-                manifest, prepare_workflow, promotion_workflow,
+                current_pin_manifest, prepare_workflow, promotion_workflow,
                 promotion_sha=controller_sha,
                 repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
                 owner_id=os.environ["EXPECTED_OWNER_ID"],
@@ -172,7 +216,10 @@ def verify_production_candidate_only():
         with open(output, "a", encoding="utf-8") as stream:
             stream.write(f"image={image}\n")
             stream.write(f"source_sha={source_sha}\n")
-            stream.write(f"manifest_commit_sha={commit}\n")
+            stream.write(f"manifest_commit_sha={candidate_commit}\n")
+            stream.write(f"promotion_commit_sha={commit}\n")
+            stream.write(f"recovery_commit_sha={commit if recovery else ''}\n")
+            stream.write(f"recovery_approval_verified={'true' if recovery else 'false'}\n")
             stream.write("candidate_verified=true\n")
     print(f"PRODUCTION CANDIDATE VERIFIED: source={source_sha}; immutable digest and SLSA provenance passed")
 

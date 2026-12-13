@@ -44,6 +44,9 @@ from release_controller import (
     validate_candidate_pr_paths,
     validate_recovery_pr_paths,
     validate_recovery_manifest,
+    validate_production_recovery_pr_paths,
+    validate_production_recovery_manifest,
+    verify_production_recovery_freshness,
     verify_recovery_freshness,
     validate_current_promotion_workflow,
     find_resumable_candidate_url,
@@ -229,9 +232,12 @@ on:
         caller = (
             "on:\n  push:\n    branches: [main]\n    paths:\n"
             "      - '.release/production-candidates/*.json'\n"
-            "permissions:\n  contents: read\n  pull-requests: read\n  id-token: write\n"
+            "      - '.release/production-recoveries/*.json'\n"
+            "permissions:\n  contents: read\n"
+            "concurrency:\n  group: clasflo-production-single-approval-caller\n"
             "jobs:\n  promote:\n"
-            "    if: github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
+            "    if: vars.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' && github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
+            "    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n      id-token: write\n"
             f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{promotion_sha}\n"
             "      allowed_repository_id: '1222379658'\n"
             "      allowed_owner_id: '279347726'\n"
@@ -243,7 +249,10 @@ on:
         invalid_callers = (
             caller.replace(promotion_sha, "c" * 40),
             caller.replace("production-candidates", "candidates"),
+            caller.replace("production-recoveries", "recoveries"),
             caller.replace("actor_id == '279347726'", "actor_id == '999999999'"),
+            caller.replace("CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' && ", ""),
+            caller.replace("clasflo-production-single-approval-caller", "clasflo-production-single-approval"),
             caller + "\n  pull_request:\n",
         )
         for invalid in invalid_callers:
@@ -264,6 +273,30 @@ on:
             self.assertIn(required, workflow)
         self.assertNotIn("gcloud builds submit", workflow)
         self.assertNotIn("workflow_dispatch:", workflow)
+
+    def test_production_caller_and_reusable_concurrency_are_distinct_and_acceptance_is_credential_free(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        reusable = (workflows / "promote-production.yml").read_text(encoding="utf-8")
+        caller = (workflows / "accept-concurrency-caller.yml").read_text(encoding="utf-8")
+        acceptance = (workflows / "accept-concurrency.yml").read_text(encoding="utf-8")
+        reusable_group = re.search(r"(?m)^  group: (.+)$", reusable).group(1)
+        caller_group = re.search(r"(?m)^  group: (.+)$", caller).group(1)
+        self.assertNotEqual(caller_group, reusable_group)
+        self.assertIn("uses: ./.github/workflows/accept-concurrency.yml", caller)
+        self.assertIn("workflow_call:", acceptance)
+        self.assertIn("permissions:\n  contents: read", caller)
+        self.assertIn("permissions:\n  contents: read", acceptance)
+        self.assertNotIn("id-token: write", caller + acceptance)
+        self.assertNotIn("gcloud", caller.lower() + acceptance.lower())
+
+    def test_production_candidate_helper_uses_github_only_workflow_contract(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  "scripts/create_candidate_pr.py").read_text(encoding="utf-8")
+        self.assertIn("validate_github_only_production_workflow_pins", source)
+        self.assertIn('promoter_path = ".github/workflows/promote-production-release.yml"', source)
+        self.assertNotIn('promoter_path = ".github/workflows/clasflo-cloud-run-release.yml"', source)
+        self.assertIn("Your personal merge ", source)
+        self.assertIn("is the production deployment approval", source)
 
     def test_candidate_script_reports_sanitized_git_push_error(self):
         error = subprocess.CalledProcessError(
@@ -1841,6 +1874,56 @@ on:
                              self.root, approved_controller_sha=approved_promotion_sha,
                              approved_preparation_controller_sha=approved_sha)
 
+    def test_production_recovery_freshness_allows_only_candidate_and_reviewed_pin_delta(self):
+        old = "b" * 40
+        new = "c" * 40
+        prep = "d" * 40
+        prep_path = ".github/workflows/prepare-production-release-candidate.yml"
+        caller_path = ".github/workflows/promote-production-release.yml"
+        prep_file = self.root / prep_path
+        caller_file = self.root / caller_path
+        prep_file.write_text(
+            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prep}\n"
+            f"  controller_sha: {prep}\n  promotion_controller_sha: {old}\n",
+            encoding="utf-8")
+        caller_file.write_text(
+            "on:\n  push:\n    branches: [main]\n    paths:\n"
+            "      - '.release/production-candidates/*.json'\n"
+            "concurrency:\n  group: clasflo-production-single-approval\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{old}\n"
+            f"    controller_sha: {old}\n",
+            encoding="utf-8")
+        self.git("add", prep_path, caller_path)
+        self.git("commit", "-m", "original production release pins")
+        source_base = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        source = source_base
+        candidate_dir = self.root / ".release/production-candidates"
+        candidate_dir.mkdir(parents=True)
+        (candidate_dir / f"{source}.json").write_text("{}\n", encoding="utf-8")
+        prep_file.write_text(prep_file.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+        caller_file.write_text(
+            caller_file.read_text(encoding="utf-8").replace(old, new)
+            .replace("      - '.release/production-candidates/*.json'\n",
+                     "      - '.release/production-candidates/*.json'\n"
+                     "      - '.release/production-recoveries/*.json'\n")
+            .replace("clasflo-production-single-approval\n",
+                     "clasflo-production-single-approval-caller\n"),
+            encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "approved controller pins and production recovery trigger")
+        recovery_base = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        verify_production_recovery_freshness(
+            source, source_base, recovery_base, self.root,
+            original_controller_sha=old, current_controller_sha=new)
+
+        caller_file.write_text(caller_file.read_text(encoding="utf-8") + "# unrelated change\n",
+                               encoding="utf-8")
+        self.git("add", caller_path)
+        self.git("commit", "-m", "unrelated production workflow edit")
+        with self.assertRaisesRegex(ValueError, "changed beyond reviewed"):
+            verify_production_recovery_freshness(
+                source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                self.root, original_controller_sha=old, current_controller_sha=new)
 
     def test_recovery_manifest_binds_exact_original_candidate_and_pr(self):
         candidate_sha = "a" * 40
@@ -1885,6 +1968,44 @@ on:
             validate_recovery_pr_paths([expected, "README.md"], source_sha)
         with self.assertRaisesRegex(ValueError, "only the exact"):
             validate_recovery_pr_paths([f".release/recoveries/{'b' * 40}.json"], source_sha)
+
+    def test_production_recovery_binds_exact_pr639_manifest_and_digest(self):
+        source = "a" * 40
+        candidate_commit = "b" * 40
+        manifest_hash = "c" * 64
+        merged_at = "2026-12-13T12:51:01Z"
+        manifest = {
+            "source_sha": source, "build_id": "build-639", "image_digest": DIGEST,
+            "schema_baseline_sha": "d" * 40, "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
+        }
+        candidate_pr = {"number": 639, "merged_at": merged_at}
+        recovery = {
+            "format": "clasflo-production-recovery/v1",
+            "candidate_manifest_commit": candidate_commit,
+            "candidate_manifest_path": f".release/production-candidates/{source}.json",
+            "candidate_manifest_sha256": manifest_hash,
+            "candidate_pr_number": 639, "candidate_pr_merged_at": merged_at,
+            "source_sha": source, "build_id": "build-639", "image_digest": DIGEST,
+            "schema_baseline_sha": "d" * 40, "controller_sha": "e" * 40,
+            "promotion_controller_sha": "f" * 40,
+        }
+        expected_path = f".release/production-recoveries/{source}.json"
+        self.assertEqual(validate_production_recovery_pr_paths([expected_path], source), expected_path)
+        validate_production_recovery_manifest(
+            recovery, manifest, candidate_commit=candidate_commit,
+            candidate_manifest_sha256=manifest_hash, candidate_pr=candidate_pr)
+        for key, value in (("image_digest", "sha256:" + "0" * 64),
+                           ("candidate_manifest_commit", "9" * 40),
+                           ("candidate_pr_number", 638),
+                           ("candidate_manifest_sha256", "0" * 64)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "differs from"):
+                validate_production_recovery_manifest(
+                    {**recovery, key: value}, manifest,
+                    candidate_commit=candidate_commit,
+                    candidate_manifest_sha256=manifest_hash, candidate_pr=candidate_pr)
+        with self.assertRaisesRegex(ValueError, "only the exact"):
+            validate_production_recovery_pr_paths([expected_path, "README.md"], source)
 
     def test_recovery_freshness_allows_only_metadata_and_exact_reviewed_caller_delta(self):
         original_controller = "b" * 40
