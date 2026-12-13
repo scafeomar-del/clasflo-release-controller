@@ -1301,7 +1301,7 @@ def validate_production_candidate_workflow_pins(
         manifest, prepare_workflow, release_workflow, *,
         candidate_source_sha=None, candidate_manifest_commit_sha=None,
         executing_controller_sha=None):
-    """Bind production candidates to production-only preparation and release callers."""
+    """Bind the production preparation and promotion callers to their own immutable controllers."""
     prepare_refs = re.findall(
         r"clasflo-release-controller/\.github/workflows/prepare\.yml@([0-9a-f]{40})",
         prepare_workflow)
@@ -1311,24 +1311,29 @@ def validate_production_candidate_workflow_pins(
         r"^\s+promotion_controller_sha: ([0-9a-f]{40})$", prepare_workflow, re.MULTILINE)
     release_pins = re.findall(
         r"^\s+CONTROLLER_SHA: ([0-9a-f]{40})$", release_workflow, re.MULTILINE)
+    release_preparation_pins = re.findall(
+        r"""^\s+PREPARATION_CONTROLLER_SHAS_JSON: '\["([0-9a-f]{40})"\]'$""",
+        release_workflow, re.MULTILINE)
     if (len(prepare_refs) != 1 or len(prepare_inputs) != 1
             or prepare_refs[0] != prepare_inputs[0]
             or manifest.get("controller_sha") != prepare_refs[0]):
         raise ValueError("production preparation workflow does not match the manifest controller")
+    if (len(promotion_inputs) != 1
+            or manifest.get("promotion_controller_sha") != promotion_inputs[0]):
+        raise ValueError("production preparation workflow does not match the manifest promotion controller")
     handoff = (
         candidate_source_sha == PRODUCTION_CHECKOUT_HANDOFF["source_sha"]
         and candidate_manifest_commit_sha == PRODUCTION_CHECKOUT_HANDOFF["manifest_commit_sha"]
         and manifest.get("promotion_controller_sha") == PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]
-        and promotion_inputs == [prepare_refs[0]]
+        and promotion_inputs == [PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]]
         and prepare_refs[0] == PRODUCTION_CHECKOUT_HANDOFF["previous_controller_sha"]
         and isinstance(executing_controller_sha, str)
         and SHA_RE.fullmatch(executing_controller_sha)
         and release_pins == [executing_controller_sha]
     )
-    if (promotion_inputs != [prepare_refs[0]]
-            or manifest.get("promotion_controller_sha") != prepare_refs[0]
-            or (release_pins != [prepare_refs[0]] and not handoff)):
-        raise ValueError("production release workflow does not match the manifest promotion controller")
+    if (release_preparation_pins != [prepare_refs[0]]
+            or (release_pins != promotion_inputs and not handoff)):
+        raise ValueError("production release workflow does not match the manifest controller pins")
     if not re.search(r"^\s+candidate_environment: production\s*$", prepare_workflow, re.MULTILINE):
         raise ValueError("production preparation workflow is not using the production candidate namespace")
     if "candidate_manifest_commit_sha:" not in release_workflow:
@@ -1345,12 +1350,8 @@ def validate_production_candidate_workflow_pins(
     if (".release/candidates/" in release_workflow
             or "promote-release-candidate.yml" in release_workflow):
         raise ValueError("production promotion workflow references the isolated candidate path")
-    if handoff:
-        if "fetch-depth: 0" not in release_workflow:
-            raise ValueError("production deployment checkout does not fetch complete Git history")
-    elif release_pins != [prepare_refs[0]]:
-        raise ValueError("production controller pin transition is not authorized")
-
+    if handoff and "fetch-depth: 0" not in release_workflow:
+        raise ValueError("production deployment checkout does not fetch complete Git history")
 
 def validate_github_only_production_workflow_pins(
         manifest, prepare_workflow, promotion_caller, *, promotion_sha,
@@ -1462,6 +1463,7 @@ def normalize_production_deploy_checkout_depth(content, *, require_correction):
 
 
 def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None,
+                     approved_preparation_controller_sha=None,
                      candidate_manifest_commit_sha=None, current_controller_sha=None):
     if source_sha == main_first_parent_sha:
         return
@@ -1550,13 +1552,19 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
             if original.count("reuse_build_id:") or current.count(resume_block) != 1 or current.count(resume_forward) != 1:
                 raise ValueError("candidate is stale: resume configuration differs from the reviewed input")
             current = current.replace(resume_block, "").replace(resume_forward, "")
+        approved_preparation_controller_sha = (
+            approved_preparation_controller_sha or approved_controller_sha
+        )
+
         def normalize_pins(content, *, enforce_approved):
             normalized = []
             pin_count = 0
             for line in content.splitlines(keepends=True):
                 patterns = (
-                    r"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/(?:prepare|promote)\.yml@)([0-9a-f]{40})(\s*)$",
-                    r"^(\s*(?:controller_sha|promotion_controller_sha): )([0-9a-f]{40})(\s*)$",
+                    r"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/prepare\.yml@)([0-9a-f]{40})(\s*)$",
+                    r"^(\s*uses: scafeomar-del/clasflo-release-controller/\.github/workflows/promote\.yml@)([0-9a-f]{40})(\s*)$",
+                    r"^(\s*controller_sha: )([0-9a-f]{40})(\s*)$",
+                    r"^(\s*promotion_controller_sha: )([0-9a-f]{40})(\s*)$",
                     r"^(\s*preparation_controller_shas_json: '\[\")([0-9a-f]{40})(\"\]')(\s*)$",
                 )
                 if path == ".github/workflows/clasflo-cloud-run-release.yml":
@@ -1567,10 +1575,12 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                 for pattern in patterns:
                     match = re.match(pattern, line.rstrip("\n"))
                     if match:
+                        prefix = match.group(1).strip()
+                        if prefix.startswith("promotion_controller_sha:") or prefix.startswith("CONTROLLER_SHA:"):
+                            expected_sha = current_controller_sha if handoff and prefix.startswith("CONTROLLER_SHA:") else approved_controller_sha
+                        else:
+                            expected_sha = approved_preparation_controller_sha
                         sha = match.group(2)
-                        expected_sha = (current_controller_sha
-                                        if handoff and match.group(1).strip().startswith("CONTROLLER_SHA:")
-                                        else approved_controller_sha)
                         if enforce_approved and sha != expected_sha:
                             raise ValueError("candidate is stale: controller pin does not match approved SHA")
                         newline = "\n" if line.endswith("\n") else ""
