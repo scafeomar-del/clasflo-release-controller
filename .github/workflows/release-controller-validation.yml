@@ -6,8 +6,10 @@ on:
       - 'scripts/release_controller.py'
       - 'scripts/prepare_release.py'
       - 'scripts/promote_release.py'
+      - 'scripts/production_evidence.py'
       - 'scripts/create_candidate_pr.py'
       - 'scripts/test_release_controller.py'
+      - 'scripts/test_production_evidence.py'
       - '.github/workflows/prepare.yml'
       - '.github/workflows/promote.yml'
       - '.github/workflows/promote-production.yml'
@@ -27,6 +29,6 @@ jobs:
           fetch-depth: 0
       - name: Run focused controller validation
         run: |
-          python3 -m unittest discover -s scripts -p 'test_release_controller.py'
-          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/create_candidate_pr.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py
           git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
