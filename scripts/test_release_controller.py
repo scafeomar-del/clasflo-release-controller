@@ -273,6 +273,10 @@ on:
             self.assertIn(required, workflow)
         self.assertNotIn("gcloud builds submit", workflow)
         self.assertNotIn("workflow_dispatch:", workflow)
+        self.assertIn(
+            "CANDIDATE_MANIFEST_COMMIT_SHA: ${{ steps.verify.outputs.promotion_commit_sha }}",
+            workflow,
+        )
 
     def test_production_caller_and_reusable_concurrency_are_distinct_and_acceptance_is_credential_free(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
@@ -1880,8 +1884,10 @@ on:
         prep = "d" * 40
         prep_path = ".github/workflows/prepare-production-release-candidate.yml"
         caller_path = ".github/workflows/promote-production-release.yml"
+        runtime_path = "scripts/cloud_run_release.py"
         prep_file = self.root / prep_path
         caller_file = self.root / caller_path
+        runtime_file = self.root / runtime_path
         prep_file.write_text(
             f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{prep}\n"
             f"  controller_sha: {prep}\n  promotion_controller_sha: {old}\n",
@@ -1893,10 +1899,22 @@ on:
             f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{old}\n"
             f"    controller_sha: {old}\n",
             encoding="utf-8")
-        self.git("add", prep_path, caller_path)
+        runtime_file.parent.mkdir(parents=True, exist_ok=True)
+        runtime_file.write_text("release runtime\n", encoding="utf-8")
+        self.git("add", prep_path, caller_path, runtime_path)
         self.git("commit", "-m", "original production release pins")
         source_base = self.git("rev-parse", "HEAD").stdout.decode().strip()
         source = source_base
+        support_files = {
+            ".github/workflows/production-release-concurrency-acceptance.yml": "read-only acceptance\n",
+            "scripts/cloud_run_release_test.py": "release guard regression tests\n",
+            "scripts/release_workflow_compatibility_test.py": "workflow contract tests\n",
+            "scripts/validate-github-actions-workflows.rb": "workflow yaml validator\n",
+        }
+        for path, content in support_files.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
         candidate_dir = self.root / ".release/production-candidates"
         candidate_dir.mkdir(parents=True)
         (candidate_dir / f"{source}.json").write_text("{}\n", encoding="utf-8")
@@ -1916,11 +1934,21 @@ on:
             source, source_base, recovery_base, self.root,
             original_controller_sha=old, current_controller_sha=new)
 
-        caller_file.write_text(caller_file.read_text(encoding="utf-8") + "# unrelated change\n",
+        self.git("reset", "--hard", recovery_base)
+        caller_file.write_text(caller_file.read_text(encoding="utf-8") + "# unrelated workflow change\n",
                                encoding="utf-8")
         self.git("add", caller_path)
-        self.git("commit", "-m", "unrelated production workflow edit")
+        self.git("commit", "-m", "unrelated production workflow change")
         with self.assertRaisesRegex(ValueError, "changed beyond reviewed"):
+            verify_production_recovery_freshness(
+                source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
+                self.root, original_controller_sha=old, current_controller_sha=new)
+
+        self.git("reset", "--hard", recovery_base)
+        runtime_file.write_text("release runtime modified after candidate approval\n", encoding="utf-8")
+        self.git("add", runtime_path)
+        self.git("commit", "-m", "unrelated production runtime change")
+        with self.assertRaisesRegex(ValueError, "unrelated main changes"):
             verify_production_recovery_freshness(
                 source, source_base, self.git("rev-parse", "HEAD").stdout.decode().strip(),
                 self.root, original_controller_sha=old, current_controller_sha=new)
