@@ -245,6 +245,7 @@ on:
             "      emergency_stop: ${{ vars.CLASFLO_PRODUCTION_EMERGENCY_STOP }}\n")
         self.assertTrue(validate_github_only_production_workflow_pins(
             manifest, prepare, caller, promotion_sha=promotion_sha,
+            preparation_shas=[preparation_sha],
             repository_id="1222379658", owner_id="279347726", actor_id="279347726"))
         invalid_callers = (
             caller.replace(promotion_sha, "c" * 40),
@@ -259,7 +260,49 @@ on:
             with self.assertRaises(ValueError):
                 validate_github_only_production_workflow_pins(
                     manifest, prepare, invalid, promotion_sha=promotion_sha,
+                    preparation_shas=[preparation_sha],
                     repository_id="1222379658", owner_id="279347726", actor_id="279347726")
+
+    def test_github_only_recovery_accepts_manifest_pin_in_reviewed_allowlist(self):
+        original_preparation_sha = "a" * 40
+        current_preparation_sha = "c" * 40
+        promotion_sha = "b" * 40
+        manifest = {"controller_sha": original_preparation_sha,
+                    "promotion_controller_sha": promotion_sha}
+        prepare = (
+            f"uses: scafeomar-del/clasflo-release-controller/.github/workflows/prepare.yml@{current_preparation_sha}\n"
+            f"  controller_sha: {current_preparation_sha}\n  promotion_controller_sha: {promotion_sha}\n"
+            "  candidate_environment: production\n")
+        caller = (
+            "on:\n  push:\n    branches: [main]\n    paths:\n"
+            "      - '.release/production-candidates/*.json'\n"
+            "      - '.release/production-recoveries/*.json'\n"
+            "permissions:\n  contents: read\n"
+            "concurrency:\n  group: clasflo-production-single-approval-caller\n"
+            "jobs:\n  promote:\n"
+            "    if: vars.CLASFLO_PRODUCTION_SINGLE_APPROVAL_ACTIVE == 'true' && github.repository_id == '1222379658' && github.repository_owner_id == '279347726' && github.actor_id == '279347726'\n"
+            "    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n      id-token: write\n"
+            f"    uses: scafeomar-del/clasflo-release-controller/.github/workflows/promote-production.yml@{promotion_sha}\n"
+            "      allowed_repository_id: '1222379658'\n"
+            "      allowed_owner_id: '279347726'\n"
+            "      allowed_actor_id: '279347726'\n"
+            "      emergency_stop: ${{ vars.CLASFLO_PRODUCTION_EMERGENCY_STOP }}\n")
+        allowed = [original_preparation_sha, current_preparation_sha]
+        self.assertTrue(validate_github_only_production_workflow_pins(
+            manifest, prepare, caller, promotion_sha=promotion_sha,
+            preparation_shas=allowed, repository_id="1222379658",
+            owner_id="279347726", actor_id="279347726"))
+        for invalid_manifest, invalid_prepare, invalid_allowlist in (
+                (manifest, prepare, [current_preparation_sha]),
+                (manifest, prepare.replace(current_preparation_sha, original_preparation_sha), allowed),
+                (manifest, prepare, [original_preparation_sha, current_preparation_sha,
+                                     current_preparation_sha]),
+                ({**manifest, "controller_sha": "d" * 40}, prepare, allowed)):
+            with self.subTest(invalid_allowlist=invalid_allowlist), self.assertRaises(ValueError):
+                validate_github_only_production_workflow_pins(
+                    invalid_manifest, invalid_prepare, caller, promotion_sha=promotion_sha,
+                    preparation_shas=invalid_allowlist, repository_id="1222379658",
+                    owner_id="279347726", actor_id="279347726")
 
     def test_pinned_production_controller_verifies_merge_and_never_builds(self):
         workflow = (Path(__file__).resolve().parents[1] /

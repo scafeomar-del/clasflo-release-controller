@@ -91,6 +91,7 @@ def main():
             validate_github_only_production_workflow_pins(
                 manifest, prepare, promoter,
                 promotion_sha=manifest["promotion_controller_sha"],
+                preparation_shas=[manifest["controller_sha"]],
                 repository_id=os.environ["ALLOWED_REPOSITORY_ID"],
                 owner_id=os.environ["ALLOWED_OWNER_ID"],
                 actor_id=os.environ["ALLOWED_ACTOR_ID"],
