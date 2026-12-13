@@ -124,7 +124,8 @@ def verify_production_candidate_only():
             verify_production_recovery_freshness(
                 source_sha, candidate_parent, parent, ".",
                 original_controller_sha=manifest["promotion_controller_sha"],
-                current_controller_sha=controller_sha)
+                current_controller_sha=controller_sha,
+                original_preparation_controller_sha=manifest["controller_sha"])
         else:
             raise ValueError("production promotion commit must contain exactly one candidate or recovery record")
     except ValueError as exc:
