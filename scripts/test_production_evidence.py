@@ -106,6 +106,14 @@ class ProductionEvidenceTests(unittest.TestCase):
         self.assertEqual(result["baseline_commit_sha"], BASELINE)
         self.assertEqual(result["migrations"], [{"path": MIGRATION, "sha256": SQL_HASH}])
 
+    def test_revalidates_normalized_evidence_and_rejects_modified_migrations(self):
+        result = self.validate(valid_evidence())
+        self.assertEqual(self.validate(result), result)
+        changed = copy.deepcopy(result)
+        changed["migrations"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "normalized production evidence"):
+            self.validate(changed)
+
     def test_rejects_source_replay_only_or_untrusted_workflow(self):
         evidence = valid_evidence()
         evidence["rehearsal_provenance"]["workflow_path"] = ".github/workflows/fortune-frenzy-migration-verification.yml"

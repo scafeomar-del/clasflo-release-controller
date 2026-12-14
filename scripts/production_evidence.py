@@ -48,7 +48,10 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "schema_fingerprint_sha256", "migration_ledger_sha256",
         "baseline_captured_at_utc", "candidate_sha", "rehearsal_provenance",
     }
-    if not isinstance(evidence, dict) or set(evidence) != required:
+    # The first verifier receives raw provenance; subsequent checks receive its
+    # normalized, migration-bound result. Accept only those two exact shapes.
+    if (not isinstance(evidence, dict)
+            or set(evidence) not in (required, required | {"migrations"})):
         raise ValueError("production-compatible evidence is incomplete or has unexpected fields")
     if evidence["format"] != FORMAT:
         raise ValueError("production-compatible evidence format is unsupported")
@@ -206,6 +209,9 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         expected[path] = change.get("sha256")
     if not expected or by_path != expected:
         raise ValueError("production evidence migration paths or hashes differ from the exact candidate")
+    normalized_migrations = [{"path": p, "sha256": expected[p]} for p in sorted(expected)]
+    if "migrations" in evidence and evidence["migrations"] != normalized_migrations:
+        raise ValueError("normalized production evidence migration paths or hashes differ from the authenticated artifact")
     if repo_root is not None:
         for path, expected_digest in expected.items():
             source_blob = _git(repo_root, "show", f"{rehearsal['source_commit_sha']}:{path}")
@@ -220,7 +226,7 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "baseline_captured_at_utc": evidence["baseline_captured_at_utc"],
         "candidate_sha": candidate_sha,
         "rehearsal_provenance": dict(provenance),
-        "migrations": [{"path": p, "sha256": expected[p]} for p in sorted(expected)],
+        "migrations": normalized_migrations,
     }
 
 
