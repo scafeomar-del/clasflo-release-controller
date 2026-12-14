@@ -24,6 +24,7 @@ on:
       source_bucket: { type: string, required: true }
       workload_identity_provider: { type: string, required: true }
       prepare_service_account: { type: string, required: true }
+      promotion_service_account: { type: string, required: false, default: '' }
       build_service_account: { type: string, required: true }
       supabase_url: { type: string, required: true }
       supabase_publishable_key: { type: string, required: true }
@@ -207,6 +208,7 @@ jobs:
           ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository }}
           IMAGE_NAME: ${{ inputs.image_name }}
           SOURCE_BUCKET: ${{ inputs.source_bucket }}
+          PROMOTION_SERVICE_ACCOUNT: ${{ inputs.promotion_service_account }}
           BUILD_SERVICE_ACCOUNT: ${{ inputs.build_service_account }}
           SUPABASE_URL: ${{ inputs.supabase_url }}
           SUPABASE_PUBLISHABLE_KEY: ${{ inputs.supabase_publishable_key }}
