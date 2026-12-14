@@ -7,7 +7,7 @@ import zipfile
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from production_evidence import validate_production_evidence
+from production_evidence import _json_without_duplicate_keys, validate_production_evidence
 from release_controller import configured_production_baseline
 
 BASELINE = "a" * 40
@@ -18,6 +18,28 @@ LEDGER = "d" * 64
 MIGRATION = "supabase/migrations/20990101000000_example.sql"
 SQL_BYTES = b"select 1;\n"
 SQL_HASH = hashlib.sha256(SQL_BYTES).hexdigest()
+RELEASE_MANIFEST_PATH = "supabase/release-manifests/test-release.json"
+RELEASE_ID = "test-release"
+INVENTORY_ALLOWLIST = {
+    "added_object_keys": ["public.example_new_object()"],
+    "modified_object_keys": [],
+    "removed_object_keys": [],
+}
+OBSERVED_DELTAS = copy.deepcopy(INVENTORY_ALLOWLIST)
+RELEASE_MANIFEST = {
+    "format_version": 1,
+    "release_id": RELEASE_ID,
+    "baseline": {
+        "commit_sha": BASELINE,
+        "project_ref": PROJECT,
+        "schema_fingerprint_sha256": FINGERPRINT,
+        "migration_ledger_sha256": LEDGER,
+    },
+    "migrations": [{"order": 1, "path": MIGRATION, "sha256": SQL_HASH}],
+    "inventory_allowlist": INVENTORY_ALLOWLIST,
+}
+RELEASE_MANIFEST_BYTES = json.dumps(RELEASE_MANIFEST, sort_keys=True, separators=(",", ":")).encode()
+RELEASE_MANIFEST_SHA = hashlib.sha256(RELEASE_MANIFEST_BYTES).hexdigest()
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 CHANGES = [{"status": "A", "path": MIGRATION, "sha256": SQL_HASH}]
 RUN_ID, ARTIFACT_ID, WORKFLOW_ID = 5001, 7001, 9001
@@ -32,10 +54,15 @@ def rehearsal_manifest():
         "baseline_captured_at_utc": "2026-12-10T20:59:34Z",
         "bundle_sha256": "f" * 64, "production_mutations": False,
         "student_rows_read": False, "existing_objects_modified": 0,
-        "existing_objects_removed": 0, "new_objects_outside_feature": 0,
+        "existing_objects_removed": 0, "new_objects_outside_feature": 1,
         "production_project_ref": PROJECT, "baseline_commit_sha": BASELINE,
         "schema_fingerprint_sha256": FINGERPRINT, "migration_ledger_sha256": LEDGER,
         "candidate_sha": CANDIDATE, "migrations": [{"path": MIGRATION, "sha256": SQL_HASH}],
+        "release_manifest_path": RELEASE_MANIFEST_PATH,
+        "approved_release_manifest_sha256": RELEASE_MANIFEST_SHA,
+        "release_id": RELEASE_ID,
+        "inventory_allowlist": copy.deepcopy(INVENTORY_ALLOWLIST),
+        "observed_inventory_deltas": copy.deepcopy(OBSERVED_DELTAS),
     }
 
 
@@ -82,6 +109,8 @@ class ProductionEvidenceTests(unittest.TestCase):
     def fake_git(_root, *args):
         if args[0] == "merge-base":
             return b""
+        if args[-1].endswith(RELEASE_MANIFEST_PATH):
+            return RELEASE_MANIFEST_BYTES
         return SQL_BYTES if args[-1].endswith(".sql") else b"trusted rehearsal workflow\n"
 
     def validate(self, evidence, payload=None):
@@ -105,6 +134,90 @@ class ProductionEvidenceTests(unittest.TestCase):
         result = self.validate(valid_evidence())
         self.assertEqual(result["baseline_commit_sha"], BASELINE)
         self.assertEqual(result["migrations"], [{"path": MIGRATION, "sha256": SQL_HASH}])
+        self.assertEqual(result["release_manifest_path"], RELEASE_MANIFEST_PATH)
+        self.assertEqual(result["inventory_allowlist"], INVENTORY_ALLOWLIST)
+        self.assertEqual(result["observed_inventory_deltas"], OBSERVED_DELTAS)
+
+    def test_accepts_manifest_authorized_nonzero_inventory_counter(self):
+        manifest = rehearsal_manifest()
+        self.assertEqual(manifest["new_objects_outside_feature"], 1)
+        self.assertEqual(self.validate(valid_evidence())["inventory_allowlist"], INVENTORY_ALLOWLIST)
+
+    def test_rejects_unauthorized_inventory_deltas_and_counter_drift(self):
+        variants = []
+        unauthorized = rehearsal_manifest()
+        unauthorized["observed_inventory_deltas"]["added_object_keys"] = ["public.unapproved()"]
+        variants.append(unauthorized)
+        understated = rehearsal_manifest()
+        understated["new_objects_outside_feature"] = 0
+        variants.append(understated)
+        for manifest in variants:
+            evidence = valid_evidence()
+            evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
+            with self.subTest(manifest=manifest), self.assertRaises(ValueError):
+                self.validate(evidence, artifact_zip(manifest))
+
+    def test_rejects_release_manifest_or_artifact_binding_drift(self):
+        variants = []
+        mismatch = rehearsal_manifest()
+        mismatch["inventory_allowlist"]["added_object_keys"] = ["public.different()"]
+        variants.append(mismatch)
+        unknown = rehearsal_manifest()
+        unknown["observed_inventory_deltas"]["unexpected"] = []
+        variants.append(unknown)
+        unsorted = rehearsal_manifest()
+        unsorted["observed_inventory_deltas"]["added_object_keys"] = ["public.z()", "public.a()"]
+        variants.append(unsorted)
+        for manifest in variants:
+            evidence = valid_evidence()
+            evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
+            with self.subTest(manifest=manifest), self.assertRaises(ValueError):
+                self.validate(evidence, artifact_zip(manifest))
+
+    def test_rejects_manifest_hash_identity_baseline_and_migration_drift(self):
+        variants = []
+        changed = copy.deepcopy(RELEASE_MANIFEST)
+        changed["release_id"] = "other-release"
+        variants.append((changed, {}, "mismatched identity"))
+        changed = copy.deepcopy(RELEASE_MANIFEST)
+        changed["format_version"] = 2
+        variants.append((changed, {}, "mismatched identity"))
+        changed = copy.deepcopy(RELEASE_MANIFEST)
+        changed["unexpected"] = True
+        variants.append((changed, {}, "mismatched identity"))
+        changed = copy.deepcopy(RELEASE_MANIFEST)
+        changed["baseline"]["commit_sha"] = "0" * 40
+        variants.append((changed, {}, "different trusted baseline"))
+        changed = copy.deepcopy(RELEASE_MANIFEST)
+        changed["migrations"][0]["sha256"] = "0" * 64
+        variants.append((changed, {}, "migration order, paths, or hashes"))
+        for changed_manifest, artifact_overrides, expected_error in variants:
+            encoded = json.dumps(changed_manifest, sort_keys=True, separators=(",", ":")).encode()
+            rehearsal = rehearsal_manifest()
+            rehearsal.update(artifact_overrides)
+            rehearsal["approved_release_manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
+            payload = artifact_zip(rehearsal)
+            evidence = valid_evidence()
+            evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+            with patch("production_evidence._github_get_json", side_effect=lambda url, token: github_json(url, token, payload)), \
+                 patch("production_evidence._github_get_bytes", return_value=payload), \
+                 patch("production_evidence._git", side_effect=lambda _root, *args: encoded if args[-1].endswith(RELEASE_MANIFEST_PATH) else self.fake_git(_root, *args)), \
+                 self.subTest(manifest=changed_manifest), self.assertRaisesRegex(ValueError, expected_error):
+                validate_production_evidence(evidence, baseline_sha=BASELINE, candidate_sha=CANDIDATE,
+                    expected_project_ref=PROJECT, expected_fingerprint_sha256=FINGERPRINT,
+                    expected_ledger_sha256=LEDGER, changes=CHANGES, now=NOW, repo_root="synthetic",
+                    github_token="token", repo_full_name="org/repo",
+                    expected_repository_id=REPO_ID, expected_actor_id=ACTOR_ID)
+        bad_binding = valid_evidence()
+        manifest = rehearsal_manifest()
+        manifest["approved_release_manifest_sha256"] = "0" * 64
+        bad_binding["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            self.validate(bad_binding, artifact_zip(manifest))
+
+    def test_rejects_duplicate_json_fields(self):
+        with self.assertRaisesRegex(ValueError, "duplicate field"):
+            _json_without_duplicate_keys('{"release_id":"one","release_id":"two"}')
 
     def test_revalidates_normalized_evidence_and_rejects_modified_migrations(self):
         result = self.validate(valid_evidence())
@@ -216,7 +329,7 @@ class ProductionEvidenceTests(unittest.TestCase):
         evidence = valid_evidence()
         evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(artifact_zip(manifest)).hexdigest()
         with patch("production_evidence._git", side_effect=self.fake_git), \
-             self.assertRaisesRegex(ValueError, "paths or hashes"):
+             self.assertRaisesRegex(ValueError, "migration list differs"):
             self.validate(evidence, artifact_zip(manifest))
         with self.assertRaisesRegex(ValueError, "authenticated GitHub access"):
             validate_production_evidence(valid_evidence(), baseline_sha=BASELINE,

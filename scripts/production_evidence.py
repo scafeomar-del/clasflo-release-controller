@@ -14,6 +14,11 @@ from pathlib import Path
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PATH_RE = re.compile(r"^supabase/migrations/(\d{14})_([A-Za-z0-9_]+)\.sql$")
+RELEASE_MANIFEST_PATH_RE = re.compile(r"^supabase/release-manifests/[a-z0-9][a-z0-9-]{0,79}\.json$")
+RELEASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+INVENTORY_DELTA_KEYS = {
+    "added_object_keys", "modified_object_keys", "removed_object_keys",
+}
 FORMAT = "clasflo-production-schema-evidence/v1"
 REHEARSAL_WORKFLOW = ".github/workflows/production-compatible-schema-rehearsal.yml"
 REHEARSAL_ARTIFACT_FILE = "production-rehearsal.json"
@@ -32,6 +37,123 @@ def _timestamp(value, label):
     return parsed.astimezone(timezone.utc)
 
 
+def _json_without_duplicate_keys(value):
+    def unique_object(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError("production evidence JSON contains a duplicate field")
+            result[key] = item
+        return result
+    return json.loads(value, object_pairs_hook=unique_object)
+
+
+def _inventory_delta_sets(value, label):
+    if not isinstance(value, dict) or set(value) != INVENTORY_DELTA_KEYS:
+        raise ValueError(f"production rehearsal {label} inventory delta fields are incomplete or unexpected")
+    normalized = {}
+    for key in sorted(INVENTORY_DELTA_KEYS):
+        items = value[key]
+        if (not isinstance(items, list) or any(not isinstance(item, str) or not item for item in items)
+                or items != sorted(set(items))):
+            raise ValueError(f"production rehearsal {label} inventory object keys are malformed, duplicated, or unsorted")
+        normalized[key] = items
+    return normalized
+
+
+def _approved_release_manifest(rehearsal_manifest, *, baseline_sha, expected_project_ref,
+                               expected_fingerprint_sha256, expected_ledger_sha256,
+                               candidate_sha, changes, repo_root):
+    manifest_path = rehearsal_manifest.get("release_manifest_path")
+    manifest_sha256 = rehearsal_manifest.get("approved_release_manifest_sha256")
+    release_id = rehearsal_manifest.get("release_id")
+    if (not isinstance(manifest_path, str) or not RELEASE_MANIFEST_PATH_RE.fullmatch(manifest_path)
+            or not isinstance(manifest_sha256, str) or not HEX_RE.fullmatch(manifest_sha256)
+            or not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id)):
+        raise ValueError("production rehearsal release manifest binding is malformed")
+    if repo_root is None:
+        raise ValueError("release manifest cannot be authenticated without the candidate repository")
+    try:
+        manifest_bytes = _git(repo_root, "show", f"{candidate_sha}:{manifest_path}")
+        manifest = _json_without_duplicate_keys(manifest_bytes)
+    except (subprocess.CalledProcessError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("approved release manifest is unavailable in the candidate commit") from exc
+    if hashlib.sha256(manifest_bytes).hexdigest() != manifest_sha256:
+        raise ValueError("approved release manifest digest differs from the candidate commit")
+    manifest_fields = {"format_version", "release_id", "baseline", "migrations", "inventory_allowlist"}
+    if (not isinstance(manifest, dict) or set(manifest) != manifest_fields
+            or type(manifest.get("format_version")) is not int or manifest["format_version"] != 1
+            or manifest.get("release_id") != release_id):
+        raise ValueError("approved release manifest has unknown fields or a mismatched identity")
+    expected_baseline = {
+        "commit_sha": baseline_sha,
+        "project_ref": expected_project_ref,
+        "schema_fingerprint_sha256": expected_fingerprint_sha256,
+        "migration_ledger_sha256": expected_ledger_sha256,
+    }
+    if manifest.get("baseline") != expected_baseline:
+        raise ValueError("approved release manifest is bound to a different trusted baseline")
+
+    manifest_migrations = manifest.get("migrations")
+    if not isinstance(manifest_migrations, list) or not manifest_migrations:
+        raise ValueError("approved release manifest has no migration list")
+    normalized_manifest_migrations = []
+    prior_version = ""
+    for order, item in enumerate(manifest_migrations, 1):
+        if not isinstance(item, dict) or set(item) != {"order", "path", "sha256"}:
+            raise ValueError("approved release manifest migration entry is malformed")
+        if type(item["order"]) is not int or item["order"] != order:
+            raise ValueError("approved release manifest migration order is not contiguous")
+        path = item["path"]
+        match = PATH_RE.fullmatch(path) if isinstance(path, str) else None
+        digest = item["sha256"]
+        if not match or not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
+            raise ValueError("approved release manifest contains an invalid migration path or hash")
+        if match.group(1) <= prior_version:
+            raise ValueError("approved release manifest order differs from Supabase migration execution order")
+        prior_version = match.group(1)
+        normalized_manifest_migrations.append({"path": path, "sha256": digest})
+
+    expected_migrations = []
+    for change in changes:
+        if change.get("status") != "A":
+            raise ValueError("release manifest contract only supports newly added migration files")
+        path, digest = change.get("path"), change.get("sha256")
+        if not isinstance(path, str) or not PATH_RE.fullmatch(path) or not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
+            raise ValueError("candidate migration change has an invalid path or hash")
+        expected_migrations.append({"path": path, "sha256": digest})
+    if normalized_manifest_migrations != expected_migrations:
+        raise ValueError("release manifest migration order, paths, or hashes differ from the exact candidate change set")
+    artifact_migrations = rehearsal_manifest.get("migrations")
+    if artifact_migrations != normalized_manifest_migrations:
+        raise ValueError("authenticated rehearsal artifact migration list differs from the approved manifest")
+
+    allowlist = _inventory_delta_sets(manifest.get("inventory_allowlist"), "approved")
+    artifact_allowlist = _inventory_delta_sets(rehearsal_manifest.get("inventory_allowlist"), "artifact allowlist")
+    observed = _inventory_delta_sets(rehearsal_manifest.get("observed_inventory_deltas"), "observed")
+    if allowlist != artifact_allowlist:
+        raise ValueError("authenticated rehearsal artifact allowlist differs from the approved manifest")
+    if observed != allowlist:
+        raise ValueError("observed schema inventory deltas contain missing or unauthorized object keys")
+
+    derived_counts = {
+        "existing_objects_modified": len(observed["modified_object_keys"]),
+        "existing_objects_removed": len(observed["removed_object_keys"]),
+        "new_objects_outside_feature": len(observed["added_object_keys"]),
+    }
+    for key, count in derived_counts.items():
+        actual = rehearsal_manifest.get(key)
+        if type(actual) is not int or actual != count:
+            raise ValueError(f"production rehearsal {key} counter does not match its observed inventory set")
+    return {
+        "release_manifest_path": manifest_path,
+        "approved_release_manifest_sha256": manifest_sha256,
+        "release_id": release_id,
+        "inventory_allowlist": allowlist,
+        "observed_inventory_deltas": observed,
+    }
+
+
 def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
                                  expected_project_ref, expected_fingerprint_sha256,
                                  expected_ledger_sha256, changes, now=None,
@@ -48,10 +170,14 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "schema_fingerprint_sha256", "migration_ledger_sha256",
         "baseline_captured_at_utc", "candidate_sha", "rehearsal_provenance",
     }
+    normalized_fields = {
+        "migrations", "release_manifest_path", "approved_release_manifest_sha256",
+        "release_id", "inventory_allowlist", "observed_inventory_deltas",
+    }
     # The first verifier receives raw provenance; subsequent checks receive its
     # normalized, migration-bound result. Accept only those two exact shapes.
     if (not isinstance(evidence, dict)
-            or set(evidence) not in (required, required | {"migrations"})):
+            or set(evidence) not in (required, required | normalized_fields)):
         raise ValueError("production-compatible evidence is incomplete or has unexpected fields")
     if evidence["format"] != FORMAT:
         raise ValueError("production-compatible evidence format is unsupported")
@@ -137,7 +263,7 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
                      if not entry.is_dir() and entry.filename == REHEARSAL_ARTIFACT_FILE]
             if len(files) != 1 or len(archive.infolist()) != 1 or files[0].file_size > 2 * 1024 * 1024:
                 raise ValueError("production rehearsal artifact contents are incomplete or unexpected")
-            rehearsal_manifest = json.loads(archive.read(files[0]))
+            rehearsal_manifest = _json_without_duplicate_keys(archive.read(files[0]))
     except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("production rehearsal artifact is invalid") from exc
     rehearsal_fields = {
@@ -147,6 +273,8 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "existing_objects_modified", "existing_objects_removed", "new_objects_outside_feature",
         "production_project_ref", "baseline_commit_sha", "schema_fingerprint_sha256",
         "migration_ledger_sha256", "candidate_sha", "migrations",
+        "release_manifest_path", "approved_release_manifest_sha256", "release_id",
+        "inventory_allowlist", "observed_inventory_deltas",
     }
     if not isinstance(rehearsal_manifest, dict) or set(rehearsal_manifest) != rehearsal_fields:
         raise ValueError("production rehearsal artifact manifest is incomplete or contains disallowed data")
@@ -159,24 +287,36 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
     artifact_captured = _timestamp(rehearsal_manifest["baseline_captured_at_utc"], "baseline")
     if artifact_captured != captured:
         raise ValueError("production baseline timestamp differs from authenticated rehearsal artifact")
+    release_binding = _approved_release_manifest(
+        rehearsal_manifest, baseline_sha=baseline_sha,
+        expected_project_ref=expected_project_ref,
+        expected_fingerprint_sha256=expected_fingerprint_sha256,
+        expected_ledger_sha256=expected_ledger_sha256,
+        candidate_sha=candidate_sha, changes=changes, repo_root=repo_root,
+    )
+    if "migrations" in evidence:
+        for key, value in release_binding.items():
+            if evidence.get(key) != value:
+                raise ValueError(f"normalized production evidence differs from authenticated artifact: {key}")
     rehearsal = {key: rehearsal_manifest[key] for key in (
         "passed", "restored_production_schema", "source_commit_sha", "completed_at_utc",
         "bundle_sha256", "production_mutations", "student_rows_read",
-        "existing_objects_modified", "existing_objects_removed", "new_objects_outside_feature")}
+        "existing_objects_modified", "existing_objects_removed", "new_objects_outside_feature",
+        "release_manifest_path", "approved_release_manifest_sha256", "release_id",
+        "inventory_allowlist", "observed_inventory_deltas")}
     rehearsal_keys = {
         "passed", "restored_production_schema", "source_commit_sha",
         "completed_at_utc", "bundle_sha256", "production_mutations",
         "student_rows_read", "existing_objects_modified", "existing_objects_removed",
-        "new_objects_outside_feature",
+        "new_objects_outside_feature", "release_manifest_path",
+        "approved_release_manifest_sha256", "release_id", "inventory_allowlist",
+        "observed_inventory_deltas",
     }
     if not isinstance(rehearsal, dict) or set(rehearsal) != rehearsal_keys:
         raise ValueError("production rehearsal evidence is incomplete or contains disallowed data")
     if (rehearsal["passed"] is not True or rehearsal["restored_production_schema"] is not True
             or rehearsal["production_mutations"] is not False
             or rehearsal["student_rows_read"] is not False
-            or any(type(rehearsal[k]) is not int or rehearsal[k] != 0
-                   for k in ("existing_objects_modified", "existing_objects_removed",
-                             "new_objects_outside_feature"))
             or not SHA_RE.fullmatch(rehearsal["source_commit_sha"] or "")
             or not HEX_RE.fullmatch(rehearsal["bundle_sha256"] or "")):
         raise ValueError("production-compatible rehearsal did not satisfy its safety assertions")
@@ -226,6 +366,7 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "baseline_captured_at_utc": evidence["baseline_captured_at_utc"],
         "candidate_sha": candidate_sha,
         "rehearsal_provenance": dict(provenance),
+        **release_binding,
         "migrations": normalized_migrations,
     }
 
@@ -260,7 +401,7 @@ def main():
             raise ValueError("candidate production migration set contains a non-new SQL change")
         digest = hashlib.sha256(_git(root, "show", f"{args.candidate_sha}:{path}")).hexdigest()
         changes.append({"status": status, "path": path, "sha256": digest})
-    evidence = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+    evidence = _json_without_duplicate_keys(Path(args.evidence).read_text(encoding="utf-8"))
     validated = validate_production_evidence(
         evidence, baseline_sha=args.baseline_sha, candidate_sha=args.candidate_sha,
         expected_project_ref=args.project_ref,
