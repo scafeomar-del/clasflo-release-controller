@@ -16,7 +16,8 @@ from release_controller import (schema_check, discover_schema_evidence,
                                 validate_candidate_manifest,
                                 slsa_verifier_compatible_payload, verify_build_record,
                                 reject_duplicate_candidate, select_build_record,
-                                select_reusable_build)
+                                select_reusable_build,
+                                configured_production_baseline)
 
 
 def cloud_build_options():
@@ -124,6 +125,10 @@ def main():
     candidate_environment = os.environ.get("CANDIDATE_ENVIRONMENT", "isolated")
     if candidate_environment not in {"isolated", "production"}:
         raise SystemExit("candidate environment is not authorized")
+    try:
+        trusted_production_baseline = configured_production_baseline()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     promotion_service_account = os.environ.get("PROMOTION_SERVICE_ACCOUNT", "").strip()
     if candidate_environment == "production" and not promotion_service_account:
         raise SystemExit("production candidate preparation requires the promotion service account")
@@ -149,6 +154,7 @@ def main():
             os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY"),
             expected_repository_id=os.environ.get("EXPECTED_REPOSITORY_ID"),
             expected_actor_id=os.environ.get("EXPECTED_ACTOR_ID"),
+            trusted_production_baseline=trusted_production_baseline,
         )
         manifest_evidence = evidence if source_result["migration_changes"] else None
         validate_schema_result(source_result, baseline, source_sha, manifest_evidence)

@@ -6,6 +6,9 @@ on:
       controller_sha: { type: string, required: true }
       preparation_controller_shas_json: { type: string, required: true }
       schema_baseline_sha: { type: string, required: true }
+      trusted_production_project_ref: { type: string, required: true }
+      trusted_production_schema_fingerprint_sha256: { type: string, required: true }
+      trusted_production_migration_ledger_sha256: { type: string, required: true }
       emergency_stop: { type: string, required: true }
       neg_name: { type: string, required: true }
       allowed_repository_id: { type: string, required: true }
@@ -46,6 +49,9 @@ jobs:
         env:
           EMERGENCY_STOP: ${{ inputs.emergency_stop }}
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          TRUSTED_PRODUCTION_PROJECT_REF: ${{ inputs.trusted_production_project_ref }}
+          TRUSTED_PRODUCTION_SCHEMA_FINGERPRINT_SHA256: ${{ inputs.trusted_production_schema_fingerprint_sha256 }}
+          TRUSTED_PRODUCTION_MIGRATION_LEDGER_SHA256: ${{ inputs.trusted_production_migration_ledger_sha256 }}
           NEG_NAME: ${{ inputs.neg_name }}
           ALLOWED_REPOSITORY_ID: ${{ inputs.allowed_repository_id }}
           ALLOWED_OWNER_ID: ${{ inputs.allowed_owner_id }}
@@ -125,6 +131,9 @@ jobs:
           CLOUD_REGION: us-east1
           ARTIFACT_REPOSITORY: clasflo-production
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          TRUSTED_PRODUCTION_PROJECT_REF: ${{ inputs.trusted_production_project_ref }}
+          TRUSTED_PRODUCTION_SCHEMA_FINGERPRINT_SHA256: ${{ inputs.trusted_production_schema_fingerprint_sha256 }}
+          TRUSTED_PRODUCTION_MIGRATION_LEDGER_SHA256: ${{ inputs.trusted_production_migration_ledger_sha256 }}
           GITHUB_SHA: ${{ github.sha }}
           CONTROLLER_DIR: ../controller
         run: python3 ../controller/scripts/promote_release.py

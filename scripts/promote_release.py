@@ -13,6 +13,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from release_controller import (reverify_manifest_schema, validate_candidate_manifest,
+                               configured_production_baseline,
                                slsa_verifier_compatible_payload, verify_build_record,
                                verify_human_authorization, verify_freshness,
                                check_emergency_stop, restore_traffic,
@@ -164,6 +165,7 @@ def verify_production_candidate_only():
             repo_full_name=repo_name,
             expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
             expected_actor_id=os.environ["ALLOWED_ACTOR_ID"],
+            trusted_production_baseline=configured_production_baseline(),
         )
     except (KeyError, json.JSONDecodeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -353,6 +355,7 @@ def main():
             repo_full_name=repo_name,
             expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
             expected_actor_id=os.environ["EXPECTED_ACTOR_ID"],
+            trusted_production_baseline=configured_production_baseline(),
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
