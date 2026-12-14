@@ -1210,13 +1210,16 @@ on:
         with patch("release_controller._github_get_json", side_effect=[
                 workflow, {"workflow_runs": [trusted_run]}, merged_pr,
                 {"artifacts": [manifest_artifact]}, trusted_run, merged_pr,
-                {"artifacts": [migration_artifact]}]), \
+                {"artifacts": [migration_artifact]}]) as get_json, \
              patch("release_controller._github_get_bytes",
                    side_effect=[manifest_archive, migration_archive]):
             result = schema_check(
                 self.baseline, candidate, self.root, github_token="read-token",
                 repo_full_name="owner/repo", expected_repository_id="100",
                 expected_actor_id="200")
+        runs_request = get_json.call_args_list[1].args[0]
+        self.assertIn("/actions/workflows/88/runs?per_page=100", runs_request)
+        self.assertNotIn("status=completed", runs_request)
         self.assertEqual(result["verified_migrations"][0]["sha256"], sql_hash)
 
     def test_automatic_schema_evidence_rejects_untrusted_actor_and_wrong_artifact_name(self):

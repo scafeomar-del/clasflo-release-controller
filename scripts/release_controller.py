@@ -437,9 +437,13 @@ def discover_schema_evidence(candidate_sha, repo_root, token, repo_full_name, *,
     if (type(workflow_id) is not int or workflow.get("path") != MIGRATION_EVIDENCE_WORKFLOW
             or workflow.get("state") != "active"):
         raise ValueError("the configured migration evidence workflow is missing or inactive")
+    # GitHub's workflow-run `status=completed` filter can omit a run that the
+    # direct run endpoint reports as completed/success. Fetch the bounded recent
+    # set and keep completion, conclusion, actor, repository, branch, event,
+    # workflow identity, source hash, and artifact checks below authoritative.
     runs = _github_get_json(
         f"{api}/repos/{repo_full_name}/actions/workflows/{workflow_id}/runs"
-        "?status=completed&per_page=100", token).get("workflow_runs", [])
+        "?per_page=100", token).get("workflow_runs", [])
 
     def exact_or_reviewed_main_run(run):
         event = run.get("event")
