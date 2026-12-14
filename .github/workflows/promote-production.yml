@@ -131,6 +131,9 @@ jobs:
           CLOUD_REGION: us-east1
           ARTIFACT_REPOSITORY: clasflo-production
           SCHEMA_BASELINE_SHA: ${{ inputs.schema_baseline_sha }}
+          TRUSTED_PRODUCTION_PROJECT_REF: ${{ inputs.trusted_production_project_ref }}
+          TRUSTED_PRODUCTION_SCHEMA_FINGERPRINT_SHA256: ${{ inputs.trusted_production_schema_fingerprint_sha256 }}
+          TRUSTED_PRODUCTION_MIGRATION_LEDGER_SHA256: ${{ inputs.trusted_production_migration_ledger_sha256 }}
           GITHUB_SHA: ${{ github.sha }}
           CONTROLLER_DIR: ../controller
         run: python3 ../controller/scripts/promote_release.py

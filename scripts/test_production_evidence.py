@@ -217,5 +217,15 @@ class ProductionEvidenceTests(unittest.TestCase):
                 changes=CHANGES, now=NOW)
 
 
+class PromotionEvidenceEnvironmentTests(unittest.TestCase):
+    def test_promotion_verification_receives_protected_baseline(self):
+        from pathlib import Path
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/promote-production.yml").read_text()
+        verify = workflow.split("      - id: verify\n", 1)[1].split("      - name: Deploy", 1)[0]
+        self.assertIn("CANDIDATE_ENVIRONMENT: production", verify)
+        for variable in ("PROJECT_REF", "SCHEMA_FINGERPRINT_SHA256", "MIGRATION_LEDGER_SHA256"):
+            self.assertIn("TRUSTED_PRODUCTION_" + variable + ":", verify)
+
+
 if __name__ == "__main__":
     unittest.main()
