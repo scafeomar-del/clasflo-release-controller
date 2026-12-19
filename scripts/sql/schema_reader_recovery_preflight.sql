@@ -155,6 +155,41 @@ BEGIN
                 function_name;
         END IF;
 
+
+        IF encode(
+            sha256(convert_to(function_record.prosrc, 'UTF8')),
+            'hex'
+        ) IS DISTINCT FROM (CASE function_name
+                WHEN 'preserve_google_form_paper_answer_overrides'
+                THEN 'ba290eb0c13860d2c12c86a4123e66977fce4a6c95363ebd4ac3995a195438a4'
+                WHEN 'validate_durable_assignment_block_media'
+                THEN 'd1e9d361d1fcf44e615b403500cc2dafa8b1d8addb16b6e81648466e18e9fa83'
+                WHEN 'validate_durable_live_poll_media'
+                THEN '9b2bb193582091ca4016b833431f2417ff8ca15b3454d9dcd02e45429ac6867c'
+        END) THEN
+            RAISE EXCEPTION 'Unexpected function body: %',
+                function_name;
+        END IF;
+
+        IF function_record.prolang IS DISTINCT FROM (
+            SELECT oid FROM pg_language
+            WHERE lanname = 'plpgsql'
+        ) THEN
+            RAISE EXCEPTION 'Unexpected function language: %',
+                function_name;
+        END IF;
+
+        IF function_record.proconfig IS DISTINCT FROM
+            (CASE function_name
+                WHEN 'preserve_google_form_paper_answer_overrides'
+                THEN ARRAY['search_path=pg_catalog, public']
+                ELSE ARRAY['search_path=public']
+            END)
+        THEN
+            RAISE EXCEPTION 'Unexpected function configuration: %',
+                function_name;
+        END IF;
+
         RAISE NOTICE 'Catalog checks passed: %', function_name;
     END LOOP;
 

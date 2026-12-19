@@ -75,6 +75,15 @@ trigger_events = {
         "INSERT OR UPDATE OF media_type, media_url, media_path",
 }
 
+
+reference_dir = (
+    Path(__file__).resolve().parent
+    / "sql/schema_reader_reference_functions"
+)
+
+def restore_function(name):
+    sql((reference_dir / f"{name}.sql").read_text())
+
 created_roles = []
 database_created = False
 
@@ -94,11 +103,8 @@ try:
     sql("CREATE TABLE public.google_form_paper_answer_overrides(id int);")
 
     for function in functions:
+        restore_function(function)
         sql(f"""
-        CREATE FUNCTION public.{function}()
-        RETURNS trigger LANGUAGE plpgsql
-        AS $$ BEGIN RETURN NEW; END; $$;
-
         GRANT EXECUTE ON FUNCTION public.{function}()
         TO PUBLIC, postgres, anon, authenticated, service_role;
         """)
@@ -193,7 +199,46 @@ try:
     print("PASS 9: Incorrect update column rejected")
 
     sql(preflight)
-    print("ALL NINE REGRESSION SCENARIOS PASSED")
+
+    for name in functions:
+        config = (
+            "pg_catalog, public"
+            if name == functions[0]
+            else "public"
+        )
+
+        sql(f'''
+        CREATE OR REPLACE FUNCTION public.{name}()
+        RETURNS trigger LANGUAGE plpgsql
+        SET search_path = {config}
+        AS $$ BEGIN RETURN NEW; END; $$;
+        ''')
+
+        sql(preflight, expect=False,
+            message="Unexpected function body")
+
+        restore_function(name)
+        sql(preflight)
+
+    print("PASS 10: Modified function bodies rejected")
+
+    for name in functions:
+        sql(f'''
+        ALTER FUNCTION public.{name}()
+        SET search_path = pg_catalog;
+        ''')
+
+        sql(preflight, expect=False,
+            message="Unexpected function configuration")
+
+        restore_function(name)
+        sql(preflight)
+
+    print("PASS 11: Incorrect function search paths rejected")
+
+    sql(preflight)
+    print("ALL ELEVEN REGRESSION SCENARIOS PASSED")
+
 
 
 finally:
