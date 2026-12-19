@@ -11,6 +11,8 @@ on:
       - 'scripts/test_release_controller.py'
       - 'scripts/test_production_evidence.py'
       - 'scripts/schema_reader_preflight_regression.py'
+      - 'scripts/schema_reader_recovery.py'
+      - 'scripts/test_schema_reader_recovery.py'
       - 'scripts/sql/schema_reader_recovery_preflight.sql'
       - '.github/workflows/prepare.yml'
       - '.github/workflows/promote.yml'
