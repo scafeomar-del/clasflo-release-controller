@@ -70,6 +70,16 @@ BEGIN
                 function_name;
         END IF;
 
+
+        IF EXISTS (
+            SELECT 1
+            FROM aclexplode(function_record.proacl) a
+            WHERE pg_get_userbyid(a.grantor) <> 'postgres'
+        ) THEN
+            RAISE EXCEPTION 'Unexpected ACL grantor: %',
+                function_name;
+        END IF;
+
         CASE function_name
             WHEN 'preserve_google_form_paper_answer_overrides'
             THEN expected_bindings := ARRAY[
@@ -101,6 +111,47 @@ BEGIN
 
         IF actual_bindings IS DISTINCT FROM expected_bindings THEN
             RAISE EXCEPTION 'Unexpected trigger bindings: %',
+                function_name;
+        END IF;
+
+
+        IF EXISTS (
+            SELECT 1
+            FROM pg_trigger t
+            WHERE t.tgfoid = function_oid
+              AND NOT t.tgisinternal
+              AND (
+                  t.tgenabled <> 'O'
+                  OR t.tgqual IS NOT NULL
+                  OR t.tgnargs <> 0
+                  OR t.tgconstraint <> 0
+                  OR t.tgdeferrable
+                  OR t.tginitdeferred
+                  OR t.tgoldtable IS NOT NULL
+                  OR t.tgnewtable IS NOT NULL
+                  OR t.tgtype <> CASE
+                      WHEN function_name =
+                          'preserve_google_form_paper_answer_overrides'
+                      THEN 19
+                      ELSE 23
+                  END
+                  OR ARRAY(
+                      SELECT a.attname::text
+                      FROM unnest(t.tgattr::smallint[]) AS x(attnum)
+                      JOIN pg_attribute a
+                        ON a.attrelid = t.tgrelid
+                       AND a.attnum = x.attnum
+                      ORDER BY a.attname COLLATE "C"
+                  ) IS DISTINCT FROM CASE function_name
+                      WHEN 'preserve_google_form_paper_answer_overrides'
+                      THEN ARRAY['raw_response']
+                      WHEN 'validate_durable_assignment_block_media'
+                      THEN ARRAY['content']
+                      ELSE ARRAY['media_path', 'media_type', 'media_url']
+                  END
+              )
+        ) THEN
+            RAISE EXCEPTION 'Unexpected trigger definition: %',
                 function_name;
         END IF;
 

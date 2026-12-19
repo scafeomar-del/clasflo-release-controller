@@ -66,6 +66,15 @@ bindings = [
      functions[2])
 ]
 
+
+trigger_events = {
+    "google_form_scores": "UPDATE OF raw_response",
+    "assignment_blocks": "INSERT OR UPDATE OF content",
+    "live_polls": "INSERT OR UPDATE OF media_type, media_url, media_path",
+    "live_poll_session_questions":
+        "INSERT OR UPDATE OF media_type, media_url, media_path",
+}
+
 created_roles = []
 database_created = False
 
@@ -96,9 +105,16 @@ try:
 
     for table, trigger, function in bindings:
         sql(f"""
-        CREATE TABLE public.{table}(id int);
+        CREATE TABLE public.{table}(
+            id int,
+            raw_response jsonb,
+            content jsonb,
+            media_type text,
+            media_url text,
+            media_path text
+        );
         CREATE TRIGGER {trigger}
-        BEFORE UPDATE ON public.{table}
+        BEFORE {trigger_events[table]} ON public.{table}
         FOR EACH ROW EXECUTE FUNCTION public.{function}();
         """)
 
@@ -125,7 +141,7 @@ try:
     sql(preflight, expect=False, message="Unexpected trigger bindings")
     sql(f"""
     CREATE TRIGGER {trigger}
-    BEFORE UPDATE ON public.{table}
+    BEFORE {trigger_events[table]} ON public.{table}
     FOR EACH ROW EXECUTE FUNCTION public.{function}();
     """)
     print("PASS 5: Missing trigger")
@@ -137,7 +153,48 @@ try:
     print("PASS 6: Missing historical table")
 
     sql(preflight)
-    print("ALL SIX REGRESSION SCENARIOS PASSED")
+
+    sql(f"ALTER TABLE public.{table} DISABLE TRIGGER {trigger};")
+    sql(preflight, expect=False,
+        message="Unexpected trigger definition")
+    sql(f"ALTER TABLE public.{table} ENABLE TRIGGER {trigger};")
+    print("PASS 7: Disabled trigger rejected")
+
+    sql(f"DROP TRIGGER {trigger} ON public.{table};")
+    sql(f'''
+    CREATE TRIGGER {trigger}
+    BEFORE INSERT ON public.{table}
+    FOR EACH ROW EXECUTE FUNCTION public.{function}();
+    ''')
+    sql(preflight, expect=False,
+        message="Unexpected trigger definition")
+    sql(f"DROP TRIGGER {trigger} ON public.{table};")
+    sql(f'''
+    CREATE TRIGGER {trigger}
+    BEFORE {trigger_events[table]} ON public.{table}
+    FOR EACH ROW EXECUTE FUNCTION public.{function}();
+    ''')
+    print("PASS 8: Incorrect trigger event rejected")
+
+    sql(f"DROP TRIGGER {trigger} ON public.{table};")
+    sql(f'''
+    CREATE TRIGGER {trigger}
+    BEFORE UPDATE OF content ON public.{table}
+    FOR EACH ROW EXECUTE FUNCTION public.{function}();
+    ''')
+    sql(preflight, expect=False,
+        message="Unexpected trigger definition")
+    sql(f"DROP TRIGGER {trigger} ON public.{table};")
+    sql(f'''
+    CREATE TRIGGER {trigger}
+    BEFORE {trigger_events[table]} ON public.{table}
+    FOR EACH ROW EXECUTE FUNCTION public.{function}();
+    ''')
+    print("PASS 9: Incorrect update column rejected")
+
+    sql(preflight)
+    print("ALL NINE REGRESSION SCENARIOS PASSED")
+
 
 finally:
     if database_created:
