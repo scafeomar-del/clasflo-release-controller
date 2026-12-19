@@ -1,0 +1,26 @@
+{
+  "baseline_refresh_authorized": false,
+  "format": "clasflo-historical-reconciliation-proposal/v1",
+  "historical_placeholder_sha256": "761ff162f299f8eeb8263742143d61ea3e9dc1622ea239b943df785981093e1c",
+  "historical_release_pr": 354,
+  "historical_schema_sha256": "2bfb3cc2107348f023c2ddde0a1443d440190a502821d8de7c6082eed964b350",
+  "migration_name": "preserve_teacher_transcribed_paper_answers_in_google_form_review",
+  "migration_version": "20261008154602",
+  "original_source_recovered": false,
+  "original_source_sha256": null,
+  "production_execution_authorized": false,
+  "recovery_issue": 43,
+  "requirements": {
+    "authenticated_production_evidence": true,
+    "controller_policy_review": true,
+    "independent_schema_rehearsal": true,
+    "personal_approval": true
+  },
+  "search_results": {
+    "reachable_git_history": "not_found",
+    "reflog_history": "not_found",
+    "unreachable_commit_matches": 0,
+    "unreachable_commits_examined": 29
+  },
+  "status": "unapproved"
+}
