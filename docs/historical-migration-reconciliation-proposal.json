@@ -9,6 +9,7 @@
   "original_source_recovered": false,
   "original_source_sha256": null,
   "production_execution_authorized": false,
+  "reconciliation_status": "ledger_sql_recovered_pending_controller_review",
   "recovery_issue": 43,
   "requirements": {
     "authenticated_production_evidence": true,
@@ -22,5 +23,10 @@
     "unreachable_commit_matches": 0,
     "unreachable_commits_examined": 29
   },
-  "status": "unapproved"
+  "status": "unapproved",
+  "stored_migration_source": "supabase_migrations.schema_migrations.statements",
+  "stored_migration_sql_bytes": 3026,
+  "stored_migration_sql_recovered": true,
+  "stored_migration_sql_sha256": "526acad162c34c2655e40fb67c536856f5939100e27d4f667271a169070cadab",
+  "stored_migration_statement_count": 1
 }
