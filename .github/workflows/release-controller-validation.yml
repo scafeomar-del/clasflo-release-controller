@@ -10,6 +10,8 @@ on:
       - 'scripts/create_candidate_pr.py'
       - 'scripts/test_release_controller.py'
       - 'scripts/test_production_evidence.py'
+      - 'scripts/schema_reader_preflight_regression.py'
+      - 'scripts/sql/schema_reader_recovery_preflight.sql'
       - '.github/workflows/prepare.yml'
       - '.github/workflows/promote.yml'
       - '.github/workflows/promote-production.yml'
@@ -32,3 +34,32 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_*.py'
           python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py
           git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+
+  schema-reader-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run isolated synthetic catalog regression
+        env:
+          PREFLIGHT_TEST_CONTAINER: clasflo-acl-rehearsal
+        run: |
+          set -euo pipefail
+          docker pull postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
+          docker run -d --rm \
+            --name "$PREFLIGHT_TEST_CONTAINER" \
+            --network none \
+            --tmpfs /var/lib/postgresql/data:rw,size=1g \
+            -e POSTGRES_PASSWORD=synthetic-test-only \
+            postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
+          trap 'docker rm -f "$PREFLIGHT_TEST_CONTAINER" >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1
+          python3 scripts/schema_reader_preflight_regression.py

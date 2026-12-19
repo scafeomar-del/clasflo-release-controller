@@ -1,0 +1,118 @@
+\set ON_ERROR_STOP on
+
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+
+SET LOCAL search_path = pg_catalog;
+SET LOCAL statement_timeout = '30s';
+
+DO $preflight$
+DECLARE
+    function_name text;
+    function_oid oid;
+    function_record record;
+    actual_bindings text[];
+    expected_bindings text[];
+    actual_grants text[];
+    expected_grants text[] := ARRAY[
+        'PUBLIC:false',
+        'anon:false',
+        'authenticated:false',
+        'postgres:false',
+        'service_role:false'
+    ];
+BEGIN
+    IF current_setting('transaction_read_only') <> 'on' THEN
+        RAISE EXCEPTION 'Read-only transaction required';
+    END IF;
+
+    FOREACH function_name IN ARRAY ARRAY[
+        'preserve_google_form_paper_answer_overrides',
+        'validate_durable_assignment_block_media',
+        'validate_durable_live_poll_media'
+    ]
+    LOOP
+        function_oid := to_regprocedure(
+            format('public.%I()', function_name)
+        );
+
+        IF function_oid IS NULL THEN
+            RAISE EXCEPTION 'Missing function: %', function_name;
+        END IF;
+
+        SELECT p.* INTO STRICT function_record
+        FROM pg_proc p
+        WHERE p.oid = function_oid;
+
+        IF function_record.prorettype <> 'trigger'::regtype
+           OR function_record.prosecdef
+           OR pg_get_userbyid(function_record.proowner) <> 'postgres'
+           OR function_record.proacl IS NULL
+        THEN
+            RAISE EXCEPTION 'Unexpected function properties: %',
+                function_name;
+        END IF;
+
+        SELECT array_agg(
+            (CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                  ELSE pg_get_userbyid(a.grantee)
+             END) || ':' || a.is_grantable::text
+            ORDER BY
+            (CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                  ELSE pg_get_userbyid(a.grantee)
+             END) COLLATE "C"
+        )
+        INTO actual_grants
+        FROM aclexplode(function_record.proacl) a
+        WHERE a.privilege_type = 'EXECUTE';
+
+        IF actual_grants IS DISTINCT FROM expected_grants THEN
+            RAISE EXCEPTION 'Unexpected function ACL: %',
+                function_name;
+        END IF;
+
+        CASE function_name
+            WHEN 'preserve_google_form_paper_answer_overrides'
+            THEN expected_bindings := ARRAY[
+                'public.google_form_scores.preserve_paper_transcriptions_on_google_sync'
+            ];
+            WHEN 'validate_durable_assignment_block_media'
+            THEN expected_bindings := ARRAY[
+                'public.assignment_blocks.validate_durable_assignment_block_media_on_blocks'
+            ];
+            WHEN 'validate_durable_live_poll_media'
+            THEN expected_bindings := ARRAY[
+                'public.live_poll_session_questions.validate_durable_live_poll_media_on_session_questions',
+                'public.live_polls.validate_durable_live_poll_media_on_live_polls'
+            ];
+        END CASE;
+
+        SELECT array_agg(
+            n.nspname || '.' || c.relname || '.' || t.tgname
+            ORDER BY
+            (n.nspname || '.' || c.relname || '.' || t.tgname)
+            COLLATE "C"
+        )
+        INTO actual_bindings
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE t.tgfoid = function_oid
+          AND NOT t.tgisinternal;
+
+        IF actual_bindings IS DISTINCT FROM expected_bindings THEN
+            RAISE EXCEPTION 'Unexpected trigger bindings: %',
+                function_name;
+        END IF;
+
+        RAISE NOTICE 'Catalog checks passed: %', function_name;
+    END LOOP;
+
+    IF to_regclass(
+        'public.google_form_paper_answer_overrides'
+    ) IS NULL THEN
+        RAISE EXCEPTION 'Historical paper-answer table missing';
+    END IF;
+END;
+$preflight$;
+
+ROLLBACK;
