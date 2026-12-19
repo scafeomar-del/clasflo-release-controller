@@ -237,7 +237,19 @@ try:
     print("PASS 11: Incorrect function search paths rejected")
 
     sql(preflight)
-    print("ALL ELEVEN REGRESSION SCENARIOS PASSED")
+
+    transaction = (
+        Path(__file__).resolve().parent
+        / "sql/schema_reader_isolated_transaction.sql"
+    ).read_text()
+
+    sql(preflight)
+    sql(transaction)
+    sql(preflight)
+
+    print("PASS 12: Transaction correction and rollback verified")
+    print("ALL TWELVE REGRESSION SCENARIOS PASSED")
+
 
 
 

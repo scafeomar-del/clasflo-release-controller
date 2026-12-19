@@ -15,6 +15,7 @@ on:
       - 'scripts/test_schema_reader_recovery.py'
       - 'scripts/sql/schema_reader_recovery_preflight.sql'
       - 'scripts/sql/schema_reader_reference.json'
+      - 'scripts/sql/schema_reader_isolated_transaction.sql'
       - 'scripts/sql/schema_reader_reference_functions/**'
       - '.github/workflows/prepare.yml'
       - '.github/workflows/promote.yml'
