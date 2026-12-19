@@ -1,0 +1,33 @@
+{
+  "format": "clasflo-schema-reader-reference/v1",
+  "functions": {
+    "preserve_google_form_paper_answer_overrides": {
+      "body_sha256": "ba290eb0c13860d2c12c86a4123e66977fce4a6c95363ebd4ac3995a195438a4",
+      "configuration": [
+        "search_path=pg_catalog, public"
+      ],
+      "language": "plpgsql",
+      "reference_origin": "historical-schema"
+    },
+    "validate_durable_assignment_block_media": {
+      "body_sha256": "d1e9d361d1fcf44e615b403500cc2dafa8b1d8addb16b6e81648466e18e9fa83",
+      "configuration": [
+        "search_path=public"
+      ],
+      "language": "plpgsql",
+      "reference_origin": "committed-migration"
+    },
+    "validate_durable_live_poll_media": {
+      "body_sha256": "9b2bb193582091ca4016b833431f2417ff8ca15b3454d9dcd02e45429ac6867c",
+      "configuration": [
+        "search_path=public"
+      ],
+      "language": "plpgsql",
+      "reference_origin": "committed-migration"
+    }
+  },
+  "historical_schema_sha256": "2bfb3cc2107348f023c2ddde0a1443d440190a502821d8de7c6082eed964b350",
+  "media_source_commit": "be8d5342a7c2ea44ed1933a436b585c3529370c1",
+  "media_source_path": "supabase/migrations/20260930155000_enforce_durable_student_question_media.sql",
+  "media_source_sha256": "530054b74c441c2a8479cc3b4ca212468dd3d50f258613d853535672f53a81ce"
+}
