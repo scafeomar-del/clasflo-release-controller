@@ -19,6 +19,10 @@ on:
       - 'scripts/schema_reader_metadata_access_guard.sql'
       - 'scripts/schema_reader_access_postgres_regression.py'
       - 'scripts/test_schema_reader_access.py'
+      - 'scripts/schema_reader_metadata_capture.py'
+      - 'scripts/test_schema_reader_metadata_capture.py'
+      - 'scripts/schema_reader_ledger_evidence.py'
+      - 'scripts/test_schema_reader_ledger_evidence.py'
       - 'docs/schema-reader-metadata-access-review.md'
       - 'scripts/schema_reader_historical_evidence.py'
       - 'scripts/schema_reader_rehearsal_evidence.py'
@@ -51,7 +55,7 @@ jobs:
       - name: Run focused controller validation
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'
-          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py scripts/schema_reader_access.py scripts/test_schema_reader_access.py scripts/schema_reader_access_postgres_regression.py
+          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py scripts/schema_reader_access.py scripts/test_schema_reader_access.py scripts/schema_reader_access_postgres_regression.py scripts/schema_reader_metadata_capture.py scripts/test_schema_reader_metadata_capture.py scripts/schema_reader_ledger_evidence.py scripts/test_schema_reader_ledger_evidence.py
           git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
 
   schema-reader-preflight:

@@ -1,4 +1,6 @@
 \set ON_ERROR_STOP on
+\pset tuples_only on
+\pset format unaligned
 
 \if :{?approved_role}
 \else
@@ -154,11 +156,16 @@ FROM checks
 SELECT CASE WHEN :'access_approved'::boolean THEN 1 ELSE 1 / 0 END AS access_approved;
 \echo 'metadata_role_guard=PASS'
 
-SELECT count(version) AS migration_count
+SELECT json_build_object(
+         'migration_count', count(version),
+         'migrations', COALESCE(
+           json_agg(
+             json_build_object('version', version, 'name', name)
+             ORDER BY version, name
+           ),
+           '[]'::json
+         )
+       )::text
 FROM supabase_migrations.schema_migrations;
-
-SELECT version, name
-FROM supabase_migrations.schema_migrations
-ORDER BY version, name;
 
 COMMIT;
