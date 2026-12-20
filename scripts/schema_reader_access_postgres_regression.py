@@ -79,6 +79,12 @@ def main():
         admin(f"REVOKE SELECT ON public.synthetic_student_data FROM {ROLE};", DB)
         print("PASS student/application relation privilege is rejected")
 
+        for privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
+            admin(f"GRANT {privilege}(secret) ON public.synthetic_student_data TO {ROLE};", DB)
+            guard(expected_success=False)
+            admin(f"REVOKE {privilege}(secret) ON public.synthetic_student_data FROM {ROLE};", DB)
+            print(f"PASS non-ledger column-level {privilege} privilege is rejected")
+
         admin(f"GRANT SELECT(statements) ON supabase_migrations.schema_migrations TO {ROLE};", DB)
         guard(expected_success=False)
         admin(f"REVOKE SELECT(statements) ON supabase_migrations.schema_migrations FROM {ROLE};", DB)
@@ -112,7 +118,7 @@ def main():
         if "approved_role is required" not in missing:
             raise RuntimeError("Missing role binding did not fail closed")
         print("PASS missing approved role binding is rejected")
-        print("ALL TEN SYNTHETIC ACCESS REGRESSION CASES PASSED")
+        print("ALL FOURTEEN SYNTHETIC ACCESS REGRESSION CASES PASSED")
     finally:
         admin(f"DROP DATABASE IF EXISTS {DB};", expected_success=True)
         for role in reversed(created):

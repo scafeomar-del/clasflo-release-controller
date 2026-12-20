@@ -101,6 +101,23 @@ WITH expected AS (
       ) AS no_other_relation_access,
       NOT EXISTS (
         SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid
+        CROSS JOIN expected e
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+          AND NOT (n.nspname = 'supabase_migrations'
+                   AND c.relname = 'schema_migrations')
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND (has_column_privilege(e.role_name, c.oid, a.attnum, 'SELECT')
+            OR has_column_privilege(e.role_name, c.oid, a.attnum, 'INSERT')
+            OR has_column_privilege(e.role_name, c.oid, a.attnum, 'UPDATE')
+            OR has_column_privilege(e.role_name, c.oid, a.attnum, 'REFERENCES'))
+      ) AS no_other_relation_column_privileges,
+      NOT EXISTS (
+        SELECT 1
         FROM pg_namespace n, expected e
         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast',
                                 'supabase_migrations')
@@ -145,14 +162,14 @@ SELECT checks.*,
        AND target_exists AND version_is_not_null AND target_schema_usage
        AND no_table_level_privileges
        AND approved_column_reads AND no_other_column_reads AND no_column_writes
-       AND no_other_relation_access AND no_other_schema_create
+       AND no_other_relation_access AND no_other_relation_column_privileges AND no_other_schema_create
        AND no_other_sequence_privileges AND no_large_object_privileges
        AND no_target_schema_create
        AND no_application_security_definer_calls AS access_approved
 FROM checks
 \gset
 
-\echo metadata_role_guard checks role_exists=:role_exists role_flags=:role_flags identity=:identity_matches memberships=:no_role_memberships target=:target_exists version_not_null=:version_is_not_null schema_usage=:target_schema_usage table_privileges=:no_table_level_privileges approved_columns=:approved_column_reads other_columns=:no_other_column_reads writes=:no_column_writes other_relations=:no_other_relation_access schema_create=:no_other_schema_create sequence_privileges=:no_other_sequence_privileges large_objects=:no_large_object_privileges target_schema_create=:no_target_schema_create security_definer_functions=:no_application_security_definer_calls
+\echo metadata_role_guard checks role_exists=:role_exists role_flags=:role_flags identity=:identity_matches memberships=:no_role_memberships target=:target_exists version_not_null=:version_is_not_null schema_usage=:target_schema_usage table_privileges=:no_table_level_privileges approved_columns=:approved_column_reads other_columns=:no_other_column_reads writes=:no_column_writes other_relations=:no_other_relation_access other_column_privileges=:no_other_relation_column_privileges schema_create=:no_other_schema_create sequence_privileges=:no_other_sequence_privileges large_objects=:no_large_object_privileges target_schema_create=:no_target_schema_create security_definer_functions=:no_application_security_definer_calls
 SELECT CASE WHEN :'access_approved'::boolean THEN 1 ELSE 1 / 0 END AS access_approved;
 \echo 'metadata_role_guard=PASS'
 
