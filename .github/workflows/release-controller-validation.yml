@@ -11,6 +11,8 @@ on:
       - 'scripts/test_release_controller.py'
       - 'scripts/test_production_evidence.py'
       - 'scripts/schema_reader_preflight_regression.py'
+      - 'scripts/schema_reader_container_safety.py'
+      - 'scripts/test_schema_reader_container_safety.py'
       - 'scripts/schema_reader_recovery.py'
       - 'scripts/schema_reader_historical_evidence.py'
       - 'scripts/schema_reader_rehearsal_evidence.py'
@@ -54,22 +56,52 @@ jobs:
           persist-credentials: false
       - name: Run isolated synthetic catalog regression
         env:
-          PREFLIGHT_TEST_CONTAINER: clasflo-acl-rehearsal
+          PREFLIGHT_TEST_CONTAINER: clasflo-acl-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           docker pull postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
           docker run -d --rm \
             --name "$PREFLIGHT_TEST_CONTAINER" \
+            --label "clasflo.schema-reader.preflight=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --network none \
             --tmpfs /var/lib/postgresql/data:rw,size=1g \
             -e POSTGRES_PASSWORD=synthetic-test-only \
             postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
-          trap 'docker rm -f "$PREFLIGHT_TEST_CONTAINER" >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 30); do
-            if docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1; then
-              break
+          attempt=0
+          until docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Synthetic PostgreSQL did not become ready" >&2
+              exit 1
             fi
             sleep 2
           done
           docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1
           python3 scripts/schema_reader_preflight_regression.py
+
+      - name: Remove and verify the isolated PostgreSQL container
+        if: always()
+        env:
+          PREFLIGHT_TEST_CONTAINER: clasflo-acl-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          container_ids="$(docker ps -aq --no-trunc --filter "name=^/${PREFLIGHT_TEST_CONTAINER}$")"
+          if [ -n "$container_ids" ]; then
+            if [ "$(printf '%s\n' "$container_ids" | wc -l | tr -d ' ')" != "1" ]; then
+              echo "Ambiguous preflight container identity" >&2
+              exit 1
+            fi
+            if ! docker rm -f "$PREFLIGHT_TEST_CONTAINER" >/dev/null; then
+              remaining="$(docker ps -aq --no-trunc --filter "name=^/${PREFLIGHT_TEST_CONTAINER}$")"
+              if [ -n "$remaining" ]; then
+                echo "Preflight container removal failed" >&2
+                exit 1
+              fi
+            fi
+          fi
+          remaining="$(docker ps -aq --no-trunc --filter "name=^/${PREFLIGHT_TEST_CONTAINER}$")"
+          if [ -n "$remaining" ]; then
+            echo "Preflight container remains after cleanup" >&2
+            exit 1
+          fi

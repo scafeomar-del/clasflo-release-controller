@@ -6,6 +6,8 @@ import uuid
 import os
 from pathlib import Path
 
+from schema_reader_container_safety import validate_container_isolation
+
 container = os.environ.get(
     "PREFLIGHT_TEST_CONTAINER", "clasflo-acl-rehearsal"
 )
@@ -15,13 +17,7 @@ info = json.loads(subprocess.check_output(
     ["docker", "inspect", container]
 ))[0]
 
-if not (
-    info["State"]["Running"]
-    and info["HostConfig"]["NetworkMode"] == "none"
-    and not info["HostConfig"]["PortBindings"]
-    and not info["Mounts"]
-):
-    raise RuntimeError("Isolated disposable container required")
+validate_container_isolation(info)
 
 preflight = (
     Path(__file__).resolve().parent
