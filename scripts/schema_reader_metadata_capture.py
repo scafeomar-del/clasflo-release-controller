@@ -29,6 +29,7 @@ from schema_reader_access import (
 
 WORKFLOW_PATH = ".github/workflows/schema-metadata-capture.yml"
 ARTIFACT_FILE = "schema-metadata-ledger.json"
+POLICY_PATH = Path(__file__).with_name("schema_reader_access_policy.json")
 QUERY_DESCRIPTION = (
     "SELECT json_build_object('migration_count', count(version), 'migrations', "
     "COALESCE(json_agg(json_build_object('version', version, 'name', name) "
@@ -98,6 +99,16 @@ def _gcloud_environment(environment):
     return {key: environment[key] for key in allowed if environment.get(key)}
 
 
+def _verify_checkout_sha(path, expected, label, *, environment, runner):
+    result = _run(
+        ["git", "-C", str(path), "rev-parse", "HEAD"],
+        environment={key: environment[key] for key in ("PATH", "HOME") if environment.get(key)},
+        runner=runner,
+    )
+    if result.returncode != 0 or result.stdout.strip() != expected:
+        raise AccessPolicyError(f"Checked-out {label} revision differs from reviewed SHA")
+
+
 def _approved_secret(policy, *, runner=subprocess.run, environment=None):
     reference = policy["credential_reference"]
     _, project_number, _, secret_name, _, version = reference.split("/")
@@ -157,10 +168,10 @@ def _parse_guard_output(stdout):
     return ledger
 
 
-def capture_metadata(policy_path, output_dir, environment=None, *, runner=subprocess.run):
+def capture_metadata(output_dir, environment=None, *, runner=subprocess.run):
     """Capture only approved version/name metadata after all bindings pass."""
     environment = dict(environment or os.environ)
-    policy_file = Path(policy_path)
+    policy_file = Path(POLICY_PATH)
     try:
         policy_bytes = policy_file.read_bytes()
         policy = json.loads(policy_bytes)
@@ -175,6 +186,15 @@ def capture_metadata(policy_path, output_dir, environment=None, *, runner=subpro
     workspace = environment.get("GITHUB_WORKSPACE")
     if not workspace:
         raise AccessPolicyError("GitHub workspace path is unavailable")
+    _verify_checkout_sha(
+        workspace, policy["approved_workflow_sha"], "application",
+        environment=environment, runner=runner,
+    )
+    controller_root = Path(__file__).parents[1]
+    _verify_checkout_sha(
+        controller_root, policy["approved_controller_sha"], "controller",
+        environment=environment, runner=runner,
+    )
     workflow_file = Path(workspace) / WORKFLOW_PATH
     try:
         workflow_bytes = workflow_file.read_bytes()
@@ -269,11 +289,10 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--policy", required=True)
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
     try:
-        created = capture_metadata(args.policy, args.output_dir)
+        created = capture_metadata(args.output_dir)
     except AccessPolicyError as exc:
         raise SystemExit(str(exc)) from exc
     print(f"Metadata ledger artifact created: {created.name}")
