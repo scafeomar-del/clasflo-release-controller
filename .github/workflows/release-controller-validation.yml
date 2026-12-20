@@ -14,6 +14,12 @@ on:
       - 'scripts/schema_reader_container_safety.py'
       - 'scripts/test_schema_reader_container_safety.py'
       - 'scripts/schema_reader_recovery.py'
+      - 'scripts/schema_reader_access.py'
+      - 'scripts/schema_reader_access_policy.json'
+      - 'scripts/schema_reader_metadata_access_guard.sql'
+      - 'scripts/schema_reader_access_postgres_regression.py'
+      - 'scripts/test_schema_reader_access.py'
+      - 'docs/schema-reader-metadata-access-review.md'
       - 'scripts/schema_reader_historical_evidence.py'
       - 'scripts/schema_reader_rehearsal_evidence.py'
       - 'scripts/test_schema_reader_rehearsal_evidence.py'
@@ -45,7 +51,7 @@ jobs:
       - name: Run focused controller validation
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'
-          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py
+          python3 -m py_compile scripts/release_controller.py scripts/prepare_release.py scripts/promote_release.py scripts/production_evidence.py scripts/create_candidate_pr.py scripts/schema_reader_access.py scripts/test_schema_reader_access.py scripts/schema_reader_access_postgres_regression.py
           git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
 
   schema-reader-preflight:
@@ -79,6 +85,7 @@ jobs:
           done
           docker exec "$PREFLIGHT_TEST_CONTAINER" pg_isready -U postgres -h 127.0.0.1
           python3 scripts/schema_reader_preflight_regression.py
+          python3 scripts/schema_reader_access_postgres_regression.py
 
       - name: Remove and verify the isolated PostgreSQL container
         if: always()

@@ -1,0 +1,12 @@
+{
+  "format": "clasflo-metadata-capture-access/v1",
+  "review_status": "pending_qualified_review",
+  "expected_database_role": null,
+  "expected_database_host": null,
+  "expected_database_name": null,
+  "credential_reference": null,
+  "environment": null,
+  "reviewer_identity": null,
+  "reviewed_at_utc": null,
+  "approved_workflow_sha": null
+}
