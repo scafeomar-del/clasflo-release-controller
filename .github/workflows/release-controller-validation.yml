@@ -19,6 +19,7 @@ on:
       - 'scripts/test_schema_reader_rehearsal_evidence.py'
       - 'scripts/test_schema_reader_historical_evidence.py'
       - 'docs/historical-migration-reconciliation-proposal.json'
+      - 'docs/schema-reader-recovery-policy.md'
       - 'scripts/test_schema_reader_recovery.py'
       - 'scripts/sql/schema_reader_recovery_preflight.sql'
       - 'scripts/sql/schema_reader_reference.json'
