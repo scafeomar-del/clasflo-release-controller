@@ -1,5 +1,7 @@
 """Fail-closed checks for the synthetic schema-reader PostgreSQL container."""
 
+import json
+
 
 DATA_DIRECTORY = "/var/lib/postgresql/data"
 DATA_TMPFS_OPTIONS = "rw,size=1g"
@@ -45,5 +47,27 @@ def validate_container_isolation(info):
         and expected_tmpfs == {DATA_DIRECTORY: DATA_TMPFS_OPTIONS}
         and inspected_tmpfs
     ):
-        raise RuntimeError("Isolated disposable container required")
+        summary = {
+            "running": info.get("State", {}).get("Running"),
+            "network_mode": host.get("NetworkMode"),
+            "port_bindings_present": bool(host.get("PortBindings")),
+            "host_binds_count": len(host.get("Binds") or []),
+            "host_mounts_count": len(host.get("Mounts") or []),
+            "configured_tmpfs": expected_tmpfs,
+            "mounts": [
+                {
+                    "type": mount.get("Type"),
+                    "source": mount.get("Source", ""),
+                    "destination": mount.get("Destination"),
+                    "mode": mount.get("Mode"),
+                    "rw": mount.get("RW"),
+                }
+                for mount in mounts
+                if isinstance(mount, dict)
+            ] if isinstance(mounts, list) else None,
+        }
+        raise RuntimeError(
+            "Isolated disposable container required: "
+            + json.dumps(summary, sort_keys=True, separators=(",", ":"))
+        )
     return True
