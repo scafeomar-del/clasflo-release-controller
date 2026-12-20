@@ -18,19 +18,7 @@ def inspect_record():
             "Mounts": [],
             "Tmpfs": {DATA_DIRECTORY: DATA_TMPFS_OPTIONS},
         },
-        "Mounts": [{
-            "Type": "tmpfs",
-            "Source": "",
-            "Destination": DATA_DIRECTORY,
-            "Mode": DATA_TMPFS_OPTIONS,
-            "RW": True,
-        }, {
-            "Type": "tmpfs",
-            "Source": "shm",
-            "Destination": "/dev/shm",
-            "Mode": "rw,nosuid,nodev,noexec,relatime,size=65536k",
-            "RW": True,
-        }],
+        "Mounts": [],
     }
 
 
@@ -40,21 +28,13 @@ class IsolatedContainerTests(unittest.TestCase):
 
     def test_rejects_bind_mount(self):
         record = inspect_record()
-        record["Mounts"][0].update(
-            {"Type": "bind", "Source": "/host/data"}
-        )
-        record["HostConfig"]["Binds"] = [
-            f"/host/data:{DATA_DIRECTORY}:rw"
-        ]
+        record["HostConfig"]["Binds"] = [f"/host/data:{DATA_DIRECTORY}:rw"]
         with self.assertRaisesRegex(RuntimeError, "Isolated disposable"):
             validate_container_isolation(record)
 
     def test_rejects_volume_mount(self):
         record = inspect_record()
-        record["Mounts"][0].update(
-            {"Type": "volume", "Name": "unapproved"}
-        )
-        record["HostConfig"]["Mounts"] = [{"Type": "volume"}]
+        record["Mounts"] = [{"Type": "volume", "Name": "unapproved"}]
         with self.assertRaisesRegex(RuntimeError, "Isolated disposable"):
             validate_container_isolation(record)
 
