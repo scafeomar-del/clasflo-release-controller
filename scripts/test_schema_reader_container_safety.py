@@ -24,6 +24,12 @@ def inspect_record():
             "Destination": DATA_DIRECTORY,
             "Mode": DATA_TMPFS_OPTIONS,
             "RW": True,
+        }, {
+            "Type": "tmpfs",
+            "Source": "shm",
+            "Destination": "/dev/shm",
+            "Mode": "rw,nosuid,nodev,noexec,relatime,size=65536k",
+            "RW": True,
         }],
     }
 

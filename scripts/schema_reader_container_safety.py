@@ -3,6 +3,7 @@
 
 DATA_DIRECTORY = "/var/lib/postgresql/data"
 DATA_TMPFS_OPTIONS = "rw,size=1g"
+DOCKER_SHM_DIRECTORY = "/dev/shm"
 
 
 def validate_container_isolation(info):
@@ -14,16 +15,27 @@ def validate_container_isolation(info):
         raise RuntimeError("Isolated disposable container host configuration is missing")
     mounts = info.get("Mounts")
     expected_tmpfs = host.get("Tmpfs")
-    inspected_tmpfs = (
-        isinstance(mounts, list)
-        and len(mounts) == 1
-        and isinstance(mounts[0], dict)
-        and mounts[0].get("Type") == "tmpfs"
-        and mounts[0].get("Destination") == DATA_DIRECTORY
-        and mounts[0].get("Source", "") == ""
-        and mounts[0].get("RW") is True
-        and mounts[0].get("Mode") == DATA_TMPFS_OPTIONS
-    )
+    inspected_tmpfs = False
+    if isinstance(mounts, list) and len(mounts) == 2:
+        by_destination = {
+            mount.get("Destination"): mount
+            for mount in mounts
+            if isinstance(mount, dict)
+        }
+        data_mount = by_destination.get(DATA_DIRECTORY)
+        shm_mount = by_destination.get(DOCKER_SHM_DIRECTORY)
+        inspected_tmpfs = (
+            set(by_destination) == {DATA_DIRECTORY, DOCKER_SHM_DIRECTORY}
+            and isinstance(data_mount, dict)
+            and data_mount.get("Type") == "tmpfs"
+            and data_mount.get("Source", "") == ""
+            and data_mount.get("RW") is True
+            and data_mount.get("Mode") == DATA_TMPFS_OPTIONS
+            and isinstance(shm_mount, dict)
+            and shm_mount.get("Type") == "tmpfs"
+            and shm_mount.get("Source", "") in ("", "shm")
+            and shm_mount.get("RW") is True
+        )
     if not (
         info.get("State", {}).get("Running") is True
         and host.get("NetworkMode") == "none"
