@@ -21,6 +21,7 @@ from release_controller import (
     classify_paths,
     path_risk,
     schema_check,
+    verify_schema_evidence,
     discover_schema_evidence,
     validate_schema_result,
     reverify_manifest_schema,
@@ -825,6 +826,47 @@ on:
                                           expected_repository_id=100, expected_actor_id=200),
                 result,
             )
+
+    def test_schema_reader_attestation_receives_pinned_controller_commit(self):
+        from schema_reader_recovery import EXPECTED_PATH, EXPECTED_SHA256, EXPECTED_SOURCE
+
+        evidence = {
+            "independent_verification": True,
+            "candidate_sha": EXPECTED_SOURCE,
+            "verification": {"head_sha": EXPECTED_SOURCE},
+            "verified_migrations": [{
+                "path": EXPECTED_PATH,
+                "version": EXPECTED_PATH.split("/")[-1][:14],
+                "name": EXPECTED_PATH.split("/")[-1][15:-4],
+                "source_commit": EXPECTED_SOURCE,
+                "sha256": EXPECTED_SHA256,
+            }],
+            "production_compatible_rehearsal": {"synthetic": True},
+        }
+        changes = [{"status": "A", "path": EXPECTED_PATH,
+                    "sha256": EXPECTED_SHA256}]
+        trusted_controller_sha = "e" * 40
+        trusted_baseline = {
+            "project_ref": "synthetic-project",
+            "schema_fingerprint_sha256": "a" * 64,
+            "migration_ledger_sha256": "b" * 64,
+        }
+        with patch("release_controller.verified_source_file_sha256", return_value="c" * 64), \
+             patch("release_controller.git_blob_sha256", return_value="c" * 64), \
+             patch("release_controller.candidate_file_sha256", return_value=EXPECTED_SHA256), \
+             patch("release_controller._verify_migration_test_run"), \
+             patch("production_evidence.validate_production_evidence") as validate_production:
+            verify_schema_evidence(
+                changes, EXPECTED_SOURCE, self.root, evidence,
+                expected_repository_id=1, expected_actor_id=2,
+                baseline_sha="d" * 40,
+                trusted_production_baseline=trusted_baseline,
+                trusted_controller_sha=trusted_controller_sha,
+            )
+        self.assertEqual(
+            validate_production.call_args.kwargs["trusted_controller_sha"],
+            trusted_controller_sha,
+        )
 
     def test_promotion_simulation_revalidates_verified_migrations_without_cloud_mutation(self):
         path = self.root / MIGRATION

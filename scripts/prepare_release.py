@@ -155,6 +155,7 @@ def main():
             expected_repository_id=os.environ.get("EXPECTED_REPOSITORY_ID"),
             expected_actor_id=os.environ.get("EXPECTED_ACTOR_ID"),
             trusted_production_baseline=trusted_production_baseline,
+            trusted_controller_sha=os.environ.get("APPROVED_CONTROLLER_SHA"),
         )
         manifest_evidence = evidence if source_result["migration_changes"] else None
         validate_schema_result(source_result, baseline, source_sha, manifest_evidence)

@@ -25,6 +25,11 @@ Authorized human actor ID: 279347726
 
 A successful test, draft PR, issue comment, local JSON file,
 or source validation alone does not authorize execution.
+The local evidence validator recomputes schema-fingerprint, migration-ledger,
+and schema-archive digests from supplied bytes and compares them with the
+manifest. This verifies byte integrity only; it does not authenticate the
+artifact's origin. The caller must supply the controller commit from
+authenticated source metadata.
 
 ## Required rehearsal
 
@@ -59,6 +64,9 @@ Migration 20261008154602 remains unresolved.
 
 The historical placeholder and recovered schema evidence
 are not substitutes for the original migration checksum.
+The local checkout contains no recovered SQL bytes, so tests must reject
+synthetic placeholder bytes rather than mock a successful checksum. A
+positive integrity check remains pending receipt of authenticated ledger SQL.
 
 Any alternative reconciliation requires separate policy
 review and explicit approval.

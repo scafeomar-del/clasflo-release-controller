@@ -197,7 +197,8 @@ def verified_source_file_sha256(commit_sha, path, repo_root, token, repo_full_na
 def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
                  github_token=None, repo_full_name=None, *,
                  expected_repository_id=None, expected_actor_id=None,
-                 trusted_production_baseline=None):
+                 trusted_production_baseline=None,
+                 trusted_controller_sha=None):
     try:
         changes = migration_changes(baseline_sha, candidate_sha, repo_root)
         if not changes:
@@ -218,6 +219,7 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
             expected_actor_id=expected_actor_id,
             baseline_sha=baseline_sha,
             trusted_production_baseline=trusted_production_baseline,
+            trusted_controller_sha=trusted_controller_sha,
         )
         return {"compatible": True, "baseline_sha": baseline_sha,
                 "candidate_sha": candidate_sha, "migration_changes": changes,
@@ -339,7 +341,8 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
 
 def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_name,
                              expected_repository_id, expected_actor_id,
-                             trusted_production_baseline=None):
+                             trusted_production_baseline=None,
+                             trusted_controller_sha=None):
     """Reauthenticate the migration test artifact and hashes immediately before promotion."""
     validate_candidate_manifest(manifest)
     baseline = manifest["schema_baseline_sha"]
@@ -349,7 +352,8 @@ def reverify_manifest_schema(manifest, *, repo_root, github_token, repo_full_nam
                           github_token=github_token, repo_full_name=repo_full_name,
                           expected_repository_id=expected_repository_id,
                           expected_actor_id=expected_actor_id,
-                          trusted_production_baseline=trusted_production_baseline)
+                          trusted_production_baseline=trusted_production_baseline,
+                          trusted_controller_sha=trusted_controller_sha)
     validate_schema_result(actual, baseline, candidate, evidence)
     if actual != manifest["schema"]:
         raise ValueError("candidate schema evidence does not match the exact approved source")
@@ -603,7 +607,8 @@ def _verify_migration_test_run(evidence, token, repo_full_name, expected_hashes,
 def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
                            github_token=None, repo_full_name=None, *,
                            expected_repository_id=None, expected_actor_id=None,
-                           baseline_sha=None, trusted_production_baseline=None):
+                           baseline_sha=None, trusted_production_baseline=None,
+                           trusted_controller_sha=None):
     if not isinstance(evidence, dict) or evidence.get("independent_verification") is not True:
         raise ValueError("schema changes need independently verified migration evidence")
     evidence_source_sha = evidence.get("candidate_sha")
@@ -676,6 +681,7 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
             github_token=github_token, repo_full_name=repo_full_name,
             expected_repository_id=expected_repository_id,
             expected_actor_id=expected_actor_id,
+            trusted_controller_sha=trusted_controller_sha,
         )
     return verified
 

@@ -2,7 +2,6 @@ import copy
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from schema_reader_historical_evidence import (
     validate_historical_evidence,
@@ -21,13 +20,9 @@ class HistoricalEvidenceTests(unittest.TestCase):
         )
         self.sql = b"x" * EXPECTED_SIZE
 
-    @patch("schema_reader_historical_evidence.hashlib.sha256")
-    def test_valid_integrity_is_not_authorization(self, digest):
-        digest.return_value.hexdigest.return_value = EXPECTED_DIGEST
-        result = validate_historical_evidence(self.record, self.sql)
-        self.assertIs(result["integrity_verified"], True)
-        self.assertIs(result["reconciliation_approved"], False)
-        self.assertIs(result["production_execution_authorized"], False)
+    def test_unverified_placeholder_sql_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            validate_historical_evidence(self.record, self.sql)
 
     def test_wrong_checksum(self):
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):

@@ -5,6 +5,7 @@ connect to a database.
 """
 
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -326,5 +327,401 @@ def authenticate_rehearsal_artifact(
         "authenticated_artifact_id": provenance["artifact_id"],
         "authenticated_artifact_digest": provenance["artifact_digest"],
         "historical_reconciliation_approved": False,
+        "production_execution_authorized": False,
+    }
+
+
+# Strict PR #688 evidence and raw-byte functions remain separate from the
+# PR #690 authenticated security-rehearsal manifest contract.
+APPLICATION_HASH_FIELDS = {
+    "schema_fingerprint_sha256",
+    "migration_ledger_sha256",
+    "migration_ledger_bytes_sha256",
+    "schema_archive_sha256",
+}
+
+APPLICATION_REQUIRED_FIELDS = {
+    "format",
+    "project_ref",
+    "application_commit",
+    "controller_commit",
+    "migration_sha256",
+    "historical_sql_sha256",
+    "captured_at",
+    "completed_at",
+    "public_execute_removed",
+    "checks",
+} | APPLICATION_HASH_FIELDS
+
+VERIFIER_ID = "clasflo-schema-reader-raw-byte-verifier/v1"
+
+VERIFIER_FIELDS = {
+    "verifier_id",
+    "verifier_source_sha256",
+    "controller_repository",
+    "controller_commit",
+    "application_commit",
+    "project_ref",
+    "schema_fingerprint_sha256",
+    "migration_ledger_sha256",
+    "migration_ledger_bytes_sha256",
+    "schema_archive_sha256",
+    "exit_code",
+    "executed_at",
+    "transport_bundle_sha256",
+}
+
+
+def _canonical_ledger_bytes(rows):
+    if not isinstance(rows, list):
+        raise ValueError("Migration ledger rows are malformed")
+    if any(
+        not isinstance(version, str) or not version
+        or not isinstance(name, str) or not name
+        for version, name in rows
+    ):
+        raise ValueError("Migration ledger rows are malformed")
+    if len({version for version, _name in rows}) != len(rows):
+        raise ValueError("Migration ledger contains duplicate versions")
+    return "\n".join(
+        f"{version}\t{name}"
+        for version, name in sorted(rows, key=lambda row: row[0])
+    ).encode("utf-8")
+
+
+def validate_application_rehearsal_manifest(
+    manifest,
+    *,
+    schema_fingerprint_bytes,
+    migration_ledger_bytes,
+    migration_ledger_bytes_sha256,
+    schema_archive_bytes,
+    controller_commit,
+    now=None,
+):
+    """Validate claims against pinned commits and caller-supplied artifact bytes.
+
+    Fingerprint, ledger, and archive bytes must match the exact bytes whose
+    digests are recorded in the manifest. The caller must supply the
+    controller commit from authenticated source metadata. These checks do not
+    authenticate artifact provenance or authorize production execution.
+    """
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid rehearsal manifest")
+
+    if set(manifest) != APPLICATION_REQUIRED_FIELDS:
+        raise ValueError("Incomplete or unexpected evidence fields")
+
+    if not isinstance(controller_commit, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", controller_commit
+    ):
+        raise ValueError("Invalid controller commit")
+
+    expected = {
+        "format": "clasflo-schema-reader-rehearsal/v1",
+        "project_ref": PROJECT,
+        "application_commit": EXPECTED_SOURCE,
+        "controller_commit": controller_commit,
+        "migration_sha256": EXPECTED_SHA256,
+        "historical_sql_sha256": EXPECTED_DIGEST,
+    }
+
+    for key, value in expected.items():
+        if manifest[key] != value:
+            raise ValueError(f"Evidence mismatch: {key}")
+
+    for key in APPLICATION_HASH_FIELDS:
+        value = manifest[key]
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", value
+        ):
+            raise ValueError(f"Invalid digest: {key}")
+
+    artifacts = {
+        "schema_fingerprint_sha256": schema_fingerprint_bytes,
+        "schema_archive_sha256": schema_archive_bytes,
+    }
+    if not isinstance(migration_ledger_bytes, bytes) or not migration_ledger_bytes:
+        raise ValueError("Artifact bytes required for migration_ledger_bytes_sha256")
+    actual_ledger_bytes_sha256 = hashlib.sha256(migration_ledger_bytes).hexdigest()
+    if not hmac.compare_digest(actual_ledger_bytes_sha256, migration_ledger_bytes_sha256):
+        raise ValueError("Artifact digest mismatch: migration_ledger_bytes_sha256")
+    if not hmac.compare_digest(manifest["migration_ledger_bytes_sha256"], migration_ledger_bytes_sha256):
+        raise ValueError("Evidence mismatch: migration_ledger_bytes_sha256")
+
+    try:
+        ledger = json.loads(migration_ledger_bytes)
+        rows = [(item["version"], item["name"]) for item in ledger["migrations"]]
+        canonical_ledger_bytes = _canonical_ledger_bytes(rows)
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Migration ledger raw bytes are malformed") from exc
+    actual_canonical_ledger_sha256 = hashlib.sha256(canonical_ledger_bytes).hexdigest()
+    if not hmac.compare_digest(
+        actual_canonical_ledger_sha256, manifest["migration_ledger_sha256"]
+    ):
+        raise ValueError("Artifact digest mismatch: migration_ledger_sha256")
+
+    for digest_field, artifact_bytes in artifacts.items():
+        if not isinstance(artifact_bytes, bytes) or not artifact_bytes:
+            raise ValueError(
+                f"Artifact bytes required for {digest_field}"
+            )
+
+        actual_digest = hashlib.sha256(artifact_bytes).hexdigest()
+        if not hmac.compare_digest(actual_digest, manifest[digest_field]):
+            raise ValueError(f"Artifact digest mismatch: {digest_field}")
+
+    checks = manifest["checks"]
+
+    if not isinstance(checks, dict) or set(checks) != set(
+        REQUIRED_CHECKS
+    ):
+        raise ValueError("Incomplete rehearsal checks")
+
+    for key, value in REQUIRED_CHECKS.items():
+        if checks[key] is not value:
+            raise ValueError(f"Rehearsal check failed: {key}")
+
+    removed = manifest["public_execute_removed"]
+
+    if (
+        not isinstance(removed, list)
+        or len(removed) != len(EXPECTED_REMOVALS)
+        or not all(isinstance(item, str) for item in removed)
+        or set(removed) != EXPECTED_REMOVALS
+    ):
+        raise ValueError("Unexpected PUBLIC permission changes")
+
+    now = now or datetime.now(timezone.utc)
+    captured = timestamp(manifest["captured_at"])
+    completed = timestamp(manifest["completed_at"])
+
+    if not captured <= completed <= now:
+        raise ValueError("Invalid rehearsal chronology")
+
+    if (now - captured).total_seconds() > MAX_AGE_SECONDS:
+        raise ValueError("Rehearsal evidence is stale")
+
+    return {
+        "manifest_valid": True,
+        "schema_fingerprint_digest_verified": True,
+        "migration_ledger_digest_verified": True,
+        "schema_archive_digest_verified": True,
+        "artifact_authenticated": False,
+        "historical_reconciliation_approved": False,
+        "production_execution_authorized": False,
+    }
+
+
+def verify_rehearsal_artifact_bytes(
+    *,
+    schema_fingerprint_bytes,
+    migration_ledger_bytes,
+    schema_archive_bytes,
+    expected_fingerprint_sha256,
+    expected_ledger_sha256,
+    expected_ledger_bytes_sha256,
+    expected_archive_sha256,
+    expected_migration_count=None,
+):
+    """Recompute a rehearsal's three raw artifact hashes and return outputs."""
+    supplied = {
+        "schema_fingerprint_sha256": (schema_fingerprint_bytes, expected_fingerprint_sha256),
+        "schema_archive_sha256": (schema_archive_bytes, expected_archive_sha256),
+    }
+    for field, (value, expected) in supplied.items():
+        if not isinstance(value, bytes) or not value:
+            raise ValueError(f"Artifact bytes required for {field}")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError(f"Invalid expected digest for {field}")
+        actual = hashlib.sha256(value).hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(f"Artifact digest mismatch: {field}")
+    raw_ledger_digest = hashlib.sha256(migration_ledger_bytes).hexdigest()
+    if not hmac.compare_digest(raw_ledger_digest, expected_ledger_bytes_sha256):
+        raise ValueError("Artifact digest mismatch: migration_ledger_bytes_sha256")
+    try:
+        ledger = json.loads(migration_ledger_bytes)
+        if not isinstance(ledger, dict) or "migrations" not in ledger:
+            raise ValueError("ledger envelope fields are incomplete or unexpected")
+        migrations = ledger["migrations"]
+        if not isinstance(migrations, list):
+            raise ValueError("migration ledger rows are missing")
+        rows = []
+        for item in migrations:
+            if not isinstance(item, dict) or set(item) != {"version", "name"}:
+                raise ValueError("migration ledger row fields are incomplete or unexpected")
+            version = item["version"]
+            name = item["name"]
+            if not isinstance(version, str) or not version or not isinstance(name, str) or not name:
+                raise ValueError("migration ledger row is malformed")
+            rows.append((version, name))
+        if len({version for version, _name in rows}) != len(rows):
+            raise ValueError("migration ledger contains duplicate versions")
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Migration ledger raw bytes are malformed") from exc
+    if expected_migration_count is not None:
+        if type(expected_migration_count) is not int or expected_migration_count < 1:
+            raise ValueError("Expected migration ledger count is invalid")
+        if len(rows) != expected_migration_count:
+            raise ValueError("Migration ledger count differs from the approved baseline")
+    canonical = hashlib.sha256(_canonical_ledger_bytes(rows)).hexdigest()
+    if not hmac.compare_digest(canonical, expected_ledger_sha256):
+        raise ValueError("Canonical migration ledger digest mismatch")
+    return {
+        **{field: expected for field, (_value, expected) in supplied.items()},
+        "migration_ledger_sha256": canonical,
+        "migration_ledger_bytes_sha256": raw_ledger_digest,
+    }
+
+
+def validate_authenticated_rehearsal_attestation(
+    attestation,
+    *,
+    application_commit,
+    controller_commit,
+    project_ref,
+    fingerprint_sha256,
+    ledger_sha256,
+    ledger_bytes_sha256,
+    migration_sha256,
+    now=None,
+):
+    """Validate the hash-only attestation carried by an authenticated ZIP.
+
+    This validates claims only. The caller must first authenticate the GitHub
+    run, workflow source, ZIP digest, and exact JSON member. It does not
+    recompute the three source-byte hashes because the contract intentionally
+    does not retain raw schema material.
+    """
+    required = APPLICATION_REQUIRED_FIELDS
+    if not isinstance(attestation, dict) or set(attestation) != required:
+        raise ValueError("Incomplete or unexpected schema-reader attestation fields")
+
+    expected = {
+        "format": "clasflo-schema-reader-rehearsal/v1",
+        "project_ref": project_ref,
+        "application_commit": application_commit,
+        "controller_commit": controller_commit,
+        "migration_sha256": migration_sha256,
+        "historical_sql_sha256": EXPECTED_DIGEST,
+        "schema_fingerprint_sha256": fingerprint_sha256,
+        "migration_ledger_sha256": ledger_sha256,
+        "migration_ledger_bytes_sha256": ledger_bytes_sha256,
+    }
+    if not isinstance(controller_commit, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", controller_commit
+    ):
+        raise ValueError("Invalid authenticated controller commit")
+    for key, value in expected.items():
+        if attestation.get(key) != value:
+            raise ValueError(f"Authenticated attestation mismatch: {key}")
+
+    if not isinstance(attestation["schema_archive_sha256"], str) or not re.fullmatch(
+        r"[0-9a-f]{64}", attestation["schema_archive_sha256"]
+    ):
+        raise ValueError("Invalid attested schema archive digest")
+
+    checks = attestation["checks"]
+    if not isinstance(checks, dict) or set(checks) != set(REQUIRED_CHECKS):
+        raise ValueError("Incomplete schema-reader attestation checks")
+    for key, value in REQUIRED_CHECKS.items():
+        if checks[key] is not value:
+            raise ValueError(f"Schema-reader attestation check failed: {key}")
+
+    removed = attestation["public_execute_removed"]
+    if (
+        not isinstance(removed, list)
+        or len(removed) != len(EXPECTED_REMOVALS)
+        or not all(isinstance(item, str) for item in removed)
+        or set(removed) != EXPECTED_REMOVALS
+    ):
+        raise ValueError("Unexpected attested PUBLIC permission changes")
+
+    for key in APPLICATION_HASH_FIELDS:
+        if not isinstance(attestation[key], str) or not re.fullmatch(
+            r"[0-9a-f]{64}", attestation[key]
+        ):
+            raise ValueError(f"Invalid attested digest: {key}")
+
+    now = now or datetime.now(timezone.utc)
+    captured = timestamp(attestation["captured_at"])
+    completed = timestamp(attestation["completed_at"])
+    if not captured <= completed <= now:
+        raise ValueError("Invalid schema-reader attestation chronology")
+    if (now - captured).total_seconds() > MAX_AGE_SECONDS:
+        raise ValueError("Schema-reader attestation is stale")
+
+    return {
+        "attestation_valid": True,
+        "digests_attested_by_authenticated_workflow": True,
+        "raw_schema_bytes_retained": False,
+        "artifact_authenticated": False,
+        "historical_reconciliation_approved": False,
+        "production_execution_authorized": False,
+    }
+
+
+def validate_raw_byte_verifier_record(
+    record,
+    *,
+    controller_repository,
+    controller_commit,
+    verifier_source_sha256,
+    application_commit,
+    project_ref,
+    fingerprint_sha256,
+    ledger_sha256,
+    ledger_bytes_sha256,
+    archive_sha256,
+    transport_bundle_sha256,
+    now=None,
+):
+    """Validate the producer's success-gated record for raw-byte verification.
+
+    The authenticated producer creates this record only after invoking the
+    pinned verifier with the actual bytes. It records execution evidence from
+    the workflow, not independent proof against a malicious producer.
+    """
+    if not isinstance(record, dict) or set(record) != VERIFIER_FIELDS:
+        raise ValueError("Incomplete or unexpected raw-byte verifier record")
+    expected = {
+        "verifier_id": VERIFIER_ID,
+        "controller_repository": controller_repository,
+        "controller_commit": controller_commit,
+        "application_commit": application_commit,
+        "project_ref": project_ref,
+        "schema_fingerprint_sha256": fingerprint_sha256,
+        "migration_ledger_sha256": ledger_sha256,
+        "migration_ledger_bytes_sha256": ledger_bytes_sha256,
+        "schema_archive_sha256": archive_sha256,
+        "exit_code": 0,
+    }
+    for key, value in expected.items():
+        if record.get(key) != value:
+            raise ValueError(f"Raw-byte verifier record mismatch: {key}")
+    if controller_repository != "scafeomar-del/clasflo-release-controller":
+        raise ValueError("Unexpected raw-byte verifier repository")
+    if not isinstance(controller_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", controller_commit):
+        raise ValueError("Invalid raw-byte verifier controller commit")
+    for key in ("verifier_source_sha256", "schema_fingerprint_sha256", "migration_ledger_sha256", "migration_ledger_bytes_sha256", "schema_archive_sha256"):
+        if not isinstance(record.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", record[key]):
+            raise ValueError(f"Invalid raw-byte verifier digest: {key}")
+    if not isinstance(record["transport_bundle_sha256"], str) or not re.fullmatch(
+        r"[0-9a-f]{64}", record["transport_bundle_sha256"]
+    ):
+        raise ValueError("Invalid raw-byte verifier transport bundle digest")
+    if record["transport_bundle_sha256"] != transport_bundle_sha256:
+        raise ValueError("Raw-byte verifier transport bundle digest differs from the rehearsal manifest")
+    if record["verifier_source_sha256"] != verifier_source_sha256:
+        raise ValueError("Raw-byte verifier source digest differs from the pinned controller source")
+    executed = timestamp(record["executed_at"])
+    now = now or datetime.now(timezone.utc)
+    if not executed <= now or (now - executed).total_seconds() > MAX_AGE_SECONDS:
+        raise ValueError("Raw-byte verifier execution time is stale or in the future")
+    return {
+        "raw_byte_verifier_executed": True,
+        "raw_byte_digests_recomputed_by_trusted_producer": True,
+        "consumer_recomputed_raw_bytes": False,
         "production_execution_authorized": False,
     }

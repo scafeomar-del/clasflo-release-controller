@@ -166,6 +166,7 @@ def verify_production_candidate_only():
             expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
             expected_actor_id=os.environ["ALLOWED_ACTOR_ID"],
             trusted_production_baseline=configured_production_baseline(),
+            trusted_controller_sha=controller_sha,
         )
     except (KeyError, json.JSONDecodeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -356,6 +357,7 @@ def main():
             expected_repository_id=os.environ["EXPECTED_REPOSITORY_ID"],
             expected_actor_id=os.environ["EXPECTED_ACTOR_ID"],
             trusted_production_baseline=configured_production_baseline(),
+            trusted_controller_sha=controller_sha,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
