@@ -132,6 +132,99 @@ def _require_context_fields(document, context, label):
             raise ValueError(f"{label} binding mismatch: {key}")
 
 
+def _validate_security_regression_summary(summary):
+    """Require exact SEC-01/SEC-05 synthetic evidence, never infer production performance."""
+    pass_keys = {
+        "native_retake", "assignment_lock_database_regression", "role_permissions",
+        "student_first_hide_wait", "teacher_first_student_rejected_42501",
+        "unhide_progress_and_preservation", "sec05_identity_mutation_concurrency",
+        "sec05_verified_identity_conflict", "sec05_teacher_match",
+        "sec05_unrelated_identity_operations", "sec05_preservation",
+        "primary_mutation_first", "primary_acceptance_first", "district_mutation_first",
+        "district_acceptance_first", "alias_mutation_first", "alias_acceptance_first",
+    }
+    constants = {**dict.fromkeys(pass_keys, "pass"),
+        "sec05_sqlstate_40001": "observed",
+        "performance_scope": "synthetic_local_database_only",
+        "cloud_run_performance": "not_measured",
+        "matched_baseline_comparison": "not_available_without_an_independently_restored_baseline_schema",
+        "matched_workload_manifest_sha256": "ee5f65d733706ad82f6608374f9c0e44a7ff685fd695f4f498b0b95965455eca",
+        "latency_thresholds": "none; measurements are reported without performance pass/fail cutoffs",
+        "deadlock_delta": 0, "unexpected_transaction_failures": 0,
+        "expected_sqlstate_40001_conflicts": 1, "unexpected_deadlocks": 0,
+        "worker_session_limit": 4, "transaction_chunk_limit": 10,
+    }
+    extra = {"safety_timeouts_seconds", "student_cohorts",
+        "independent_assignment_visibility_changes", "visibility_lock_contention",
+        "identity_lock_contention", "preservation_fingerprint_sha256"}
+    _require_exact_fields(summary, set(constants) | extra, "SEC regression summary")
+
+    def fixed(document, expected):
+        for key, value in expected.items():
+            if type(document.get(key)) is not type(value) or document[key] != value:
+                raise ValueError(f"SEC regression evidence mismatch: {key}")
+
+    def measure(document, expected, meters):
+        _require_exact_fields(document, set(expected) | set(meters), "SEC synthetic workload")
+        fixed(document, expected)
+        for key in meters:
+            value = document[key]
+            if type(value) not in (int, float) or value < 0 or not (-float("inf") < value < float("inf")):
+                raise ValueError(f"SEC synthetic measurement is invalid: {key}")
+        if "latency_p50_ms" in document and document["latency_p50_ms"] > document["latency_p95_ms"]:
+            raise ValueError("SEC synthetic latency percentiles are inconsistent")
+
+    fixed(summary, constants)
+    if not isinstance(summary["preservation_fingerprint_sha256"], str) or not HEX_RE.fullmatch(summary["preservation_fingerprint_sha256"]):
+        raise ValueError("SEC synthetic preservation fingerprint malformed")
+    timeouts = {"session_connect": 8, "statement": 20, "transaction_lock": 8, "visibility_holder_lock": 12, "psql_worker": 30}
+    _require_exact_fields(summary["safety_timeouts_seconds"], set(timeouts), "SEC safety timeouts")
+    fixed(summary["safety_timeouts_seconds"], timeouts)
+    cohorts = summary["student_cohorts"]
+    _require_exact_fields(cohorts, {"25", "50", "100"}, "SEC student cohorts")
+    stages = {"student_progress", "profile_primary_email_mutations", "confirmed_alias_mutations", "verified_retake_acceptance"}
+    latency = {"latency_p50_ms", "latency_p95_ms", "throughput_operations_per_second"}
+    for size in (25, 50, 100):
+        cohort = cohorts[str(size)]
+        _require_exact_fields(cohort, stages, "SEC cohort stages")
+        for stage in stages:
+            measure(cohort[stage], {"students": size, "transactions": (size + 9) // 10, "transaction_failures": 0}, latency)
+    measure(summary["independent_assignment_visibility_changes"],
+            {"assignments": 3, "operations": 6, "transactions": 3, "transaction_failures": 0, "independent_assignment_transactions": True}, latency)
+    measure(summary["visibility_lock_contention"], {"transactions": 2, "transaction_failures": 0}, {"observed_lock_wait_ms", "wall_wait_ms"})
+    measure(summary["identity_lock_contention"], {"expected_sqlstate_40001_conflicts": 1, "unexpected_transaction_failures": 0}, {"conflict_response_ms", "unrelated_identity_operation_ms"})
+
+
+SEC_REHEARSAL_MIGRATION_PATHS = {
+    "supabase/migrations/20261217090000_google_form_retake_identity_synchronization.sql",
+    "supabase/migrations/20261217103901_verified_authorized_google_form_retake_recovery.sql",
+    "supabase/migrations/20261217110448_class_assignment_visibility.sql",
+    "supabase/migrations/20261219120000_google_form_retake_primary_email_conflict_guard.sql",
+}
+
+
+def _requires_sec_regressions(migrations):
+    return isinstance(migrations, list) and any(
+        isinstance(row, dict) and isinstance(row.get("path"), str)
+        and row["path"] in SEC_REHEARSAL_MIGRATION_PATHS for row in migrations
+    )
+
+
+def _validate_sec_detail_fields(details, detail_fields):
+    """Preserve old non-SEC routes; fail closed for reviewed SEC migrations."""
+    if not isinstance(details, dict):
+        raise ValueError("production rehearsal details must be an object")
+    needs_sec = (details.get("pull_request_number") == "688"
+                 or details.get("release_id") == "pr688-retake-assignment-visibility-2026-12-21"
+                 or _requires_sec_regressions(details.get("migrations"))
+                 or "security_regression_summary" in details)
+    if needs_sec:
+        _require_exact_fields(details, detail_fields | {"security_regression_summary"}, "production rehearsal details")
+        _validate_security_regression_summary(details["security_regression_summary"])
+    else:
+        _require_exact_fields(details, detail_fields, "production rehearsal details")
+
+
 def _validate_rehearsal_documents(
     documents,
     raw_files,
@@ -202,7 +295,7 @@ def _validate_rehearsal_documents(
     if require_schema_reader_attestation:
         required_rehearsal_fields.add("schema_reader_attestation")
     _require_exact_fields(rehearsal, required_rehearsal_fields, "production rehearsal summary")
-    _require_exact_fields(details, detail_fields, "production rehearsal details")
+    _validate_sec_detail_fields(details, detail_fields)
     _require_exact_fields(image, image_fields, "production image evidence")
     _require_exact_fields(cleanup, cleanup_fields, "production cleanup evidence")
 
@@ -882,6 +975,8 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         expected_ledger_sha256=expected_ledger_sha256,
         candidate_sha=candidate_sha, changes=changes, repo_root=repo_root,
     )
+    if _requires_sec_regressions(changes):
+        _validate_security_regression_summary(details_manifest.get("security_regression_summary"))
     if "migrations" in evidence:
         for key, value in release_binding.items():
             if evidence.get(key) != value:

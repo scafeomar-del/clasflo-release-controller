@@ -193,6 +193,46 @@ def detail_manifest():
     }
 
 
+def sec_regression_summary():
+    # Synthetic protocol fixture only; these measurements are not a rehearsal result.
+    passes = """native_retake assignment_lock_database_regression role_permissions
+        student_first_hide_wait teacher_first_student_rejected_42501 unhide_progress_and_preservation
+        sec05_identity_mutation_concurrency sec05_verified_identity_conflict sec05_teacher_match
+        sec05_unrelated_identity_operations sec05_preservation primary_mutation_first
+        primary_acceptance_first district_mutation_first district_acceptance_first alias_mutation_first
+        alias_acceptance_first""".split()
+    summary = dict.fromkeys(passes, "pass")
+    summary.update(
+        sec05_sqlstate_40001="observed", performance_scope="synthetic_local_database_only",
+        cloud_run_performance="not_measured",
+        matched_baseline_comparison="not_available_without_an_independently_restored_baseline_schema",
+        matched_workload_manifest_sha256="ee5f65d733706ad82f6608374f9c0e44a7ff685fd695f4f498b0b95965455eca",
+        latency_thresholds="none; measurements are reported without performance pass/fail cutoffs",
+        deadlock_delta=0, unexpected_transaction_failures=0, expected_sqlstate_40001_conflicts=1,
+        unexpected_deadlocks=0, worker_session_limit=4, transaction_chunk_limit=10,
+        preservation_fingerprint_sha256="a" * 64,
+        safety_timeouts_seconds=dict(session_connect=8, statement=20, transaction_lock=8,
+                                    visibility_holder_lock=12, psql_worker=30),
+    )
+    latency = dict(latency_p50_ms=1.0, latency_p95_ms=2.0, throughput_operations_per_second=5.0)
+    stages = ("student_progress", "profile_primary_email_mutations",
+              "confirmed_alias_mutations", "verified_retake_acceptance")
+    summary["student_cohorts"] = {
+        str(size): {stage: dict(students=size, transactions=(size + 9) // 10,
+                               transaction_failures=0, **latency) for stage in stages}
+        for size in (25, 50, 100)
+    }
+    summary["independent_assignment_visibility_changes"] = dict(
+        assignments=3, operations=6, transactions=3, transaction_failures=0,
+        independent_assignment_transactions=True, **latency)
+    summary["visibility_lock_contention"] = dict(
+        transactions=2, transaction_failures=0, observed_lock_wait_ms=1., wall_wait_ms=2.)
+    summary["identity_lock_contention"] = dict(
+        expected_sqlstate_40001_conflicts=1, unexpected_transaction_failures=0,
+        conflict_response_ms=1., unrelated_identity_operation_ms=2.)
+    return summary
+
+
 def image_manifest():
     return {
         "format": "clasflo-supabase-image-preflight/v1",
@@ -323,6 +363,73 @@ class ProductionEvidenceTests(unittest.TestCase):
                 trusted_controller_sha=(
                     CONTROLLER_SHA if trusted_controller_sha is None else trusted_controller_sha
                 ))
+
+    def test_sec_summary_authenticates_as_part_of_bound_artifact(self):
+        details = detail_manifest()
+        details["security_regression_summary"] = sec_regression_summary()
+        payload = artifact_zip(details=details)
+        evidence = valid_evidence()
+        evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+        self.assertEqual(self.validate(evidence, payload)["inventory_allowlist"], INVENTORY_ALLOWLIST)
+
+    def test_sec_migration_requires_summary_even_with_renamed_release_and_pr(self):
+        # The fixture PR and release ID are deliberately not #688 / its old ID.
+        path = "supabase/migrations/20261217110448_class_assignment_visibility.sql"
+        changed_manifest = copy.deepcopy(RELEASE_MANIFEST)
+        changed_manifest["migrations"][0]["path"] = path
+        manifest_bytes = json.dumps(changed_manifest, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(manifest_bytes).hexdigest()
+        rehearsal = rehearsal_manifest()
+        details = detail_manifest()
+        for doc in (rehearsal, details):
+            doc["approved_release_manifest_sha256"] = digest
+            doc["migrations"][0]["path"] = path
+        details["migration_replay_order"] = [path]
+        changes = [{"status": "A", "path": path, "sha256": SQL_HASH}]
+        original_fake_git = self.fake_git
+        def candidate_git(root, *args):
+            return manifest_bytes if args[-1].endswith(RELEASE_MANIFEST_PATH) else original_fake_git(root, *args)
+        for summary_present in (False, True):
+            if summary_present:
+                details["security_regression_summary"] = sec_regression_summary()
+            payload = artifact_zip(rehearsal, details)
+            evidence = valid_evidence()
+            evidence["rehearsal_provenance"]["artifact_digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+            with patch.object(self, "fake_git", side_effect=candidate_git):
+                if summary_present:
+                    self.assertEqual(self.validate(evidence, payload, changes=changes)["inventory_allowlist"], INVENTORY_ALLOWLIST)
+                else:
+                    with self.assertRaisesRegex(ValueError, "production rehearsal details"):
+                        self.validate(evidence, payload, changes=changes)
+
+    def test_sec_summary_rejects_malformed_or_missing_assertions(self):
+        details = dict(detail_manifest(), security_regression_summary=sec_regression_summary())
+        detail_fields = set(detail_manifest())
+        production_evidence._validate_sec_detail_fields(details, detail_fields)
+        for mutate in (
+            lambda s: s.pop("primary_mutation_first"),
+            lambda s: s.update(role_permissions="fail"),
+            lambda s: s.update(deadlock_delta=False),
+            lambda s: s.update(cloud_run_performance="pass"),
+            lambda s: s.update(unexpected_deadlocks=1),
+            lambda s: s.update(extra="x"),
+            lambda s: s["student_cohorts"]["50"]["student_progress"].update(transactions=4),
+            lambda s: s["student_cohorts"]["50"]["student_progress"].update(latency_p95_ms=float("nan")),
+            lambda s: s["student_cohorts"]["50"]["student_progress"].update(latency_p50_ms=3),
+            lambda s: s["identity_lock_contention"].update(expected_sqlstate_40001_conflicts=0),
+            lambda s: s["safety_timeouts_seconds"].update(statement=0),
+        ):
+            mutated = copy.deepcopy(details)
+            mutate(mutated["security_regression_summary"])
+            with self.assertRaises(ValueError):
+                production_evidence._validate_sec_detail_fields(mutated, detail_fields)
+        overrides = [{"pull_request_number": "688"},
+                     {"release_id": "pr688-retake-assignment-visibility-2026-12-21"}]
+        overrides += [{"migrations": [{"path": path}]} for path in
+                      production_evidence.SEC_REHEARSAL_MIGRATION_PATHS]
+        for override in overrides:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                production_evidence._validate_sec_detail_fields(dict(detail_manifest(), **override), detail_fields)
 
     def test_production_baseline_configuration_fails_closed_when_missing(self):
         with self.assertRaisesRegex(ValueError, "trusted production schema baseline"):
