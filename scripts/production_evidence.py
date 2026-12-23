@@ -39,7 +39,7 @@ SCHEMA_READER_MIGRATION = (
     "supabase/migrations/"
     "20261218214055_restrict_public_trigger_function_execute.sql"
 )
-SCHEMA_READER_VERIFIER_SOURCE_SHA256 = "ab42bcf21c63fdaf8de0ea89c046000e19eb10a3b89b5dd2f90f07c3eb140432"
+SCHEMA_READER_VERIFIER_SOURCE_SHA256 = "17c24ebf962804dfbfed6ad68350e3a010c6e47723e418eccc39b88124a88830"
 
 
 def _literal_source_constants(source_bytes):

@@ -330,6 +330,13 @@ def github_json(url, _token, payload=None):
 
 
 class ProductionEvidenceTests(unittest.TestCase):
+    def test_schema_reader_verifier_pin_matches_checkout_bytes(self):
+        path = Path(__file__).with_name("schema_reader_rehearsal_evidence.py")
+        self.assertEqual(
+            production_evidence.SCHEMA_READER_VERIFIER_SOURCE_SHA256,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+
     @staticmethod
     def fake_git(_root, *args):
         if args[0] == "merge-base":
