@@ -84,6 +84,8 @@ PRODUCER_CONSTANTS = {
     "RECONSTRUCTED_LEDGER_SHA256": LEDGER,
     "RECONSTRUCTED_SCHEMA_SHA256": FINGERPRINT,
     "SNAPSHOT_LEDGER_COUNT": 169,
+    "RECONSTRUCTED_INVENTORY_COUNT": 2883,
+    "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT": 21162,
     "SNAPSHOT_LEDGER_FILE_SHA256": LEDGER_BYTES_SHA,
     "SNAPSHOT_LEDGER_SHA256": LEDGER,
     "SNAPSHOT_SCHEMA_SHA256": SCHEMA_SQL_SHA,
@@ -460,6 +462,66 @@ class ProductionEvidenceTests(unittest.TestCase):
         self.assertEqual(raw_verifier["schema_archive_sha256"], details["schema_snapshot_sha256"])
         self.assertEqual(raw_verifier["transport_bundle_sha256"],
                          details["schema_snapshot_release_asset_sha256"])
+
+    def test_accepts_authenticated_refreshed_count_pins(self):
+        refreshed = {
+            "SNAPSHOT_LEDGER_COUNT": 174,
+            "RECONSTRUCTED_INVENTORY_COUNT": 2895,
+            "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT": 21198,
+        }
+        details = detail_manifest()
+        details.update(migration_ledger_count=174,
+                       schema_object_inventory_entry_count=2895,
+                       effective_privilege_inventory_entry_count=21198)
+        payload = artifact_zip(details=details)
+        evidence = valid_evidence()
+        evidence["rehearsal_provenance"]["artifact_digest"] = (
+            "sha256:" + hashlib.sha256(payload).hexdigest()
+        )
+        with patch.dict(PRODUCER_CONSTANTS, refreshed):
+            literal = production_evidence._literal_source_constants(
+                self.fake_git(None, "show", "scripts/production_compatible_schema_artifact_rehearsal.py")
+            )
+            for key, value in refreshed.items():
+                self.assertEqual(literal[key], value)
+            self.assertEqual(self.validate(evidence, payload)["baseline_commit_sha"], BASELINE)
+
+    def test_rejects_count_pin_mismatch_and_invalid_types(self):
+        expected = {
+            "SNAPSHOT_LEDGER_COUNT": (174, "migration_ledger_count"),
+            "RECONSTRUCTED_INVENTORY_COUNT": (2895, "schema_object_inventory_entry_count"),
+            "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT": (21198, "effective_privilege_inventory_entry_count"),
+        }
+        refreshed = {pin: pair[0] for pin, pair in expected.items()}
+        details = detail_manifest()
+        details.update({field: count for count, field in expected.values()})
+        def payload_for(doc):
+            payload = artifact_zip(details=doc)
+            evidence = valid_evidence()
+            evidence["rehearsal_provenance"]["artifact_digest"] = (
+                "sha256:" + hashlib.sha256(payload).hexdigest()
+            )
+            return evidence, payload
+        with patch.dict(PRODUCER_CONSTANTS, refreshed):
+            for pin, (count, field) in expected.items():
+                with self.subTest(pin=pin, case="mismatch"):
+                    wrong = dict(details, **{field: count - 1})
+                    with self.assertRaises(ValueError):
+                        self.validate(*payload_for(wrong))
+                for invalid in (True, 0, -1, float(count), str(count)):
+                    with self.subTest(pin=pin, invalid=invalid):
+                        with patch.dict(PRODUCER_CONSTANTS, {pin: invalid}):
+                            wrong = dict(details, **{field: invalid})
+                            with self.assertRaisesRegex(ValueError, f"invalid {pin}"):
+                                self.validate(*payload_for(wrong))
+
+    def test_requires_literal_inventory_count_pins(self):
+        for pin in ("RECONSTRUCTED_INVENTORY_COUNT", "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT"):
+            with self.subTest(pin=pin):
+                missing = {k: v for k, v in PRODUCER_CONSTANTS.items() if k != pin}
+                source = "\n".join(f"{key} = {value!r}" for key, value in missing.items()).encode()
+                with self.assertRaisesRegex(ValueError, "source pins are incomplete"):
+                    production_evidence._literal_source_constants(source)
 
     def test_distinct_release_and_archive_baselines_are_authenticated(self):
         calls = []

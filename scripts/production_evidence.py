@@ -49,6 +49,7 @@ def _literal_source_constants(source_bytes):
         "EXPECTED_ACTOR_ID", "EXPECTED_AMD64_IMAGES", "EXPECTED_IMAGE_INDEX_DIGESTS",
         "EXPECTED_REPOSITORY", "EXPECTED_REPOSITORY_ID", "PROJECT_REF",
         "RECONSTRUCTED_LEDGER_SHA256", "RECONSTRUCTED_SCHEMA_SHA256",
+        "RECONSTRUCTED_INVENTORY_COUNT", "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT",
         "SNAPSHOT_LEDGER_COUNT", "SNAPSHOT_LEDGER_FILE_SHA256",
         "SNAPSHOT_LEDGER_SHA256", "SNAPSHOT_SCHEMA_SHA256",
         "TRUSTED_RELEASE_BASELINE_SHA", "TRUSTED_SCHEMA_SOURCE_BASELINE_SHA",
@@ -461,9 +462,15 @@ def _validate_rehearsal_documents(
         raise ValueError("raw migration ledger digest is malformed")
     if not HEX_RE.fullmatch(details["schema_snapshot_sha256"] or ""):
         raise ValueError("schema SQL digest is malformed")
-    if (details["migration_ledger_count"] != 169
-            or details["schema_object_inventory_entry_count"] != 2883
-            or details["effective_privilege_inventory_entry_count"] != 21162):
+    inventory_count_pins = {
+        "migration_ledger_count": "SNAPSHOT_LEDGER_COUNT",
+        "schema_object_inventory_entry_count": "RECONSTRUCTED_INVENTORY_COUNT",
+        "effective_privilege_inventory_entry_count": "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT",
+    }
+    for pin in inventory_count_pins.values():
+        if type(pins[pin]) is not int or pins[pin] < 1:
+            raise ValueError(f"authenticated rehearsal producer source has an invalid {pin}")
+    if any(details[field] != pins[pin] for field, pin in inventory_count_pins.items()):
         raise ValueError("rehearsal inventory counts differ from the accepted baseline contract")
     for field in (
         "schema_object_inventory_sha256", "default_privilege_inventory_sha256",
