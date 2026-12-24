@@ -53,6 +53,7 @@ def _literal_source_constants(source_bytes):
         "SNAPSHOT_LEDGER_SHA256", "SNAPSHOT_SCHEMA_SHA256",
         "TRUSTED_RELEASE_BASELINE_SHA", "TRUSTED_SCHEMA_SOURCE_BASELINE_SHA",
     }
+    optional_names = {"NETWORK_TRANSPORT_MODE"}
     try:
         tree = ast.parse(source_bytes.decode("utf-8"))
     except (SyntaxError, UnicodeDecodeError) as exc:
@@ -68,7 +69,7 @@ def _literal_source_constants(source_bytes):
         else:
             continue
         for target in targets:
-            if not isinstance(target, ast.Name) or target.id not in names:
+            if not isinstance(target, ast.Name) or target.id not in names | optional_names:
                 continue
             if target.id in constants:
                 raise ValueError(f"trusted rehearsal producer repeats {target.id}")
@@ -76,9 +77,37 @@ def _literal_source_constants(source_bytes):
                 constants[target.id] = ast.literal_eval(value)
             except (ValueError, TypeError, SyntaxError) as exc:
                 raise ValueError(f"trusted rehearsal producer does not pin {target.id} literally") from exc
-    if set(constants) != names:
+    if not names <= set(constants) or set(constants) - names - optional_names:
         raise ValueError("trusted rehearsal producer source pins are incomplete")
+    if "NETWORK_TRANSPORT_MODE" in constants and constants["NETWORK_TRANSPORT_MODE"] != "clasflo-internal-bridge-loopback-relay/v1":
+        raise ValueError("trusted producer transport mode is not supported")
     return constants
+
+
+def _validate_network_transport(network, pins):
+    mode = pins.get("NETWORK_TRANSPORT_MODE")
+    fields = {"network_id","network_name","containers","container_platform","internal","host_binding_ipv4","images"}
+    if mode is None:
+        _require_exact_fields(network,fields,"legacy rehearsal network assessment")
+        return
+    if mode != "clasflo-internal-bridge-loopback-relay/v1":
+        raise ValueError("unapproved producer transport mode")
+    _require_exact_fields(network,fields | {"transport"},"relay rehearsal network assessment")
+    transport = network["transport"]
+    _require_exact_fields(transport,{"mode","checkpoints","listener_host","fixed_service_ports",
+        "effective_docker_publications_absent","exact_internal_membership_verified","listeners_closed",
+        "policy_refusals","connection_counts"},"protected relay transport proof")
+    if (transport["mode"] != mode or transport["checkpoints"] != ["startup","post_reset","final"]
+            or transport["listener_host"] != "127.0.0.1"
+            or transport["fixed_service_ports"] != {"db":[55322,5432],"kong":[55321,8000]}
+            or transport["effective_docker_publications_absent"] is not True
+            or transport["exact_internal_membership_verified"] is not True
+            or transport["listeners_closed"] is not True or transport["policy_refusals"] is not False
+            or type(network["containers"]) is not int or network["containers"] != 6):
+        raise ValueError("protected relay transport proof is unsafe or incomplete")
+    counts = transport["connection_counts"]
+    if not isinstance(counts,dict) or set(counts) != {"db","kong"} or any(type(n) is not int or n<=0 for n in counts.values()):
+        raise ValueError("protected relay live connection proof is incomplete")
 
 
 def _read_rehearsal_artifact(artifact_bytes):
@@ -452,11 +481,7 @@ def _validate_rehearsal_documents(
 
     network_name = f"clasflo-schema-{run['id']}-{run['run_attempt']}"
     network = details["network_assessment"]
-    network_fields = {
-        "network_id", "network_name", "containers", "container_platform",
-        "internal", "host_binding_ipv4", "images",
-    }
-    _require_exact_fields(network, network_fields, "rehearsal network assessment")
+    _validate_network_transport(network, pins)
     if (network["network_name"] != network_name
             or not isinstance(network["network_id"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", network["network_id"])
