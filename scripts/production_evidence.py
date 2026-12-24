@@ -13,6 +13,7 @@ import zipfile
 from datetime import datetime, timezone
 from release_controller import _github_get_bytes, _github_get_json
 from pathlib import Path
+from baseline_projection import verify_projection
 from r1l_production_acceptance import reject_disabled_r1l_evidence
 from schema_reader_recovery import EXPECTED_SHA256 as SCHEMA_READER_MIGRATION_SHA256
 from schema_reader_recovery import EXPECTED_SOURCE as SCHEMA_READER_APPLICATION_COMMIT
@@ -26,6 +27,7 @@ INVENTORY_DELTA_KEYS = {
     "added_object_keys", "modified_object_keys", "removed_object_keys",
 }
 FORMAT = "clasflo-production-schema-evidence/v1"
+PROJECTED_FORMAT = "clasflo-production-schema-evidence/projected-v1"
 REHEARSAL_WORKFLOW = ".github/workflows/production-compatible-schema-rehearsal.yml"
 REHEARSAL_PRODUCER_SOURCE = "scripts/production_compatible_schema_artifact_rehearsal.py"
 REHEARSAL_ARTIFACT_FILES = {
@@ -54,7 +56,11 @@ def _literal_source_constants(source_bytes):
         "SNAPSHOT_LEDGER_SHA256", "SNAPSHOT_SCHEMA_SHA256",
         "TRUSTED_RELEASE_BASELINE_SHA", "TRUSTED_SCHEMA_SOURCE_BASELINE_SHA",
     }
-    optional_names = {"NETWORK_TRANSPORT_MODE"}
+    optional_names = {"NETWORK_TRANSPORT_MODE", "BASELINE_PROJECTION_MODE",
+                      "BASELINE_PROJECTION_PINS", "PROJECTED_RELEASE_BASELINE_SHA",
+                      "RECONSTRUCTED_INVENTORY_SHA256", "RECONSTRUCTED_DEFAULT_PRIVILEGES_SHA256",
+                      "DEFAULT_PRIVILEGE_COUNT", "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_SHA256",
+                      "BASELINE_CAPTURED_AT", "SNAPSHOT_LEDGER_CAPTURED_AT"}
     try:
         tree = ast.parse(source_bytes.decode("utf-8"))
     except (SyntaxError, UnicodeDecodeError) as exc:
@@ -271,6 +277,7 @@ def _validate_rehearsal_documents(
     repo_root,
     require_schema_reader_attestation,
     now,
+    trusted_projection_policy_sha256=None,
 ):
     rehearsal = documents["production-rehearsal.json"]
     details = documents["production-rehearsal-details.json"]
@@ -323,6 +330,11 @@ def _validate_rehearsal_documents(
         "cleanup_started_at_utc", "verified_at_utc", "ownership_checks_passed",
         "resource_absence", "manifest_sha256", "evidence_sha256",
     }
+    projected = bool(trusted_projection_policy_sha256)
+    if projected:
+        if require_schema_reader_attestation:
+            raise ValueError("projected mode does not authorize schema-reader recovery attestation")
+        detail_fields.add("baseline_projection")
     if require_schema_reader_attestation:
         required_rehearsal_fields.add("schema_reader_attestation")
     _require_exact_fields(rehearsal, required_rehearsal_fields, "production rehearsal summary")
@@ -382,7 +394,7 @@ def _validate_rehearsal_documents(
     for manifest, label in ((rehearsal, "production rehearsal summary"),
                             (details, "production rehearsal details")):
         if (manifest["passed"] is not True
-                or manifest["restored_production_schema"] is not True
+                or manifest["restored_production_schema"] is not (not projected)
                 or manifest["production_mutations"] is not False
                 or manifest["student_rows_read"] is not False):
             raise ValueError(f"{label} does not prove a successful non-mutating rehearsal")
@@ -410,6 +422,13 @@ def _validate_rehearsal_documents(
         raise ValueError("production rehearsal detail manifest digest is malformed")
 
     pins = producer_constants
+    raw_projection = None
+    if projected:
+        raw_projection = verify_projection(
+            pins=pins, details=details, trusted_projection_policy_sha256=trusted_projection_policy_sha256,
+            baseline_sha=baseline_sha, expected_fingerprint_sha256=expected_fingerprint_sha256,
+            expected_ledger_sha256=expected_ledger_sha256, git=lambda *args: _git(repo_root, *args), now=now,
+        )
     expected_pins = {
         "baseline_asset_name": pins["BASELINE_ASSET_NAME"],
         "baseline_asset_sha256": pins["BASELINE_ASSET_SHA256"],
@@ -422,21 +441,25 @@ def _validate_rehearsal_documents(
         "migration_count": pins["SNAPSHOT_LEDGER_COUNT"],
     }
     archive_source_sha = pins["TRUSTED_SCHEMA_SOURCE_BASELINE_SHA"]
-    if (not SHA_RE.fullmatch(expected_pins["baseline_commit_sha"] or "")
-            or not SHA_RE.fullmatch(archive_source_sha or "")
-            or expected_pins["baseline_commit_sha"] != baseline_sha
-            or expected_pins["project_ref"] != expected_project_ref
-            or expected_pins["schema_fingerprint_sha256"] != expected_fingerprint_sha256
-            or expected_pins["migration_ledger_sha256"] != expected_ledger_sha256
-            or pins["RECONSTRUCTED_LEDGER_SHA256"] != expected_ledger_sha256):
-        raise ValueError("authenticated rehearsal producer source is pinned to a different baseline")
-    try:
-        _git(repo_root, "cat-file", "-e", f"{archive_source_sha}^{{commit}}")
-        _git(repo_root, "merge-base", "--is-ancestor", baseline_sha, archive_source_sha)
-        _git(repo_root, "diff", "--exit-code", baseline_sha, archive_source_sha,
-             "--", "supabase/migrations/")
-    except subprocess.CalledProcessError as exc:
-        raise ValueError("authenticated schema archive source is not a migration-equivalent descendant of the trusted release baseline") from exc
+    if projected:
+        if expected_pins["project_ref"] != expected_project_ref:
+            raise ValueError("authenticated projection is pinned to a different project")
+    else:
+        if (not SHA_RE.fullmatch(expected_pins["baseline_commit_sha"] or "")
+                or not SHA_RE.fullmatch(archive_source_sha or "")
+                or expected_pins["baseline_commit_sha"] != baseline_sha
+                or expected_pins["project_ref"] != expected_project_ref
+                or expected_pins["schema_fingerprint_sha256"] != expected_fingerprint_sha256
+                or expected_pins["migration_ledger_sha256"] != expected_ledger_sha256
+                or pins["RECONSTRUCTED_LEDGER_SHA256"] != expected_ledger_sha256):
+            raise ValueError("authenticated rehearsal producer source is pinned to a different baseline")
+        try:
+            _git(repo_root, "cat-file", "-e", f"{archive_source_sha}^{{commit}}")
+            _git(repo_root, "merge-base", "--is-ancestor", baseline_sha, archive_source_sha)
+            _git(repo_root, "diff", "--exit-code", baseline_sha, archive_source_sha,
+                 "--", "supabase/migrations/")
+        except subprocess.CalledProcessError as exc:
+            raise ValueError("authenticated schema archive source is not a migration-equivalent descendant of the trusted release baseline") from exc
     for field in ("BASELINE_ASSET_SHA256", "SNAPSHOT_SCHEMA_SHA256",
                   "SNAPSHOT_LEDGER_SHA256", "SNAPSHOT_LEDGER_FILE_SHA256",
                   "RECONSTRUCTED_SCHEMA_SHA256", "RECONSTRUCTED_LEDGER_SHA256"):
@@ -446,7 +469,7 @@ def _validate_rehearsal_documents(
             or details["schema_snapshot_release_asset_sha256"] != expected_pins["baseline_asset_sha256"]
             or details["schema_snapshot_release_asset_size"] != pins["BASELINE_ASSET_SIZE"]
             or details["migration_ledger_bytes_sha256"] != expected_pins["migration_ledger_bytes_sha256"]
-            or details["migration_ledger_count"] != expected_pins["migration_count"]):
+            or (not projected and details["migration_ledger_count"] != expected_pins["migration_count"])):
         raise ValueError("rehearsal archive, schema, or raw ledger digest differs from trusted producer source")
     baseline_asset = details["baseline_asset_provenance"]
     expected_baseline_asset = {
@@ -462,16 +485,17 @@ def _validate_rehearsal_documents(
         raise ValueError("raw migration ledger digest is malformed")
     if not HEX_RE.fullmatch(details["schema_snapshot_sha256"] or ""):
         raise ValueError("schema SQL digest is malformed")
-    inventory_count_pins = {
-        "migration_ledger_count": "SNAPSHOT_LEDGER_COUNT",
-        "schema_object_inventory_entry_count": "RECONSTRUCTED_INVENTORY_COUNT",
-        "effective_privilege_inventory_entry_count": "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT",
-    }
-    for pin in inventory_count_pins.values():
-        if type(pins[pin]) is not int or pins[pin] < 1:
-            raise ValueError(f"authenticated rehearsal producer source has an invalid {pin}")
-    if any(details[field] != pins[pin] for field, pin in inventory_count_pins.items()):
-        raise ValueError("rehearsal inventory counts differ from the accepted baseline contract")
+    if not projected:
+        inventory_count_pins = {
+            "migration_ledger_count": "SNAPSHOT_LEDGER_COUNT",
+            "schema_object_inventory_entry_count": "RECONSTRUCTED_INVENTORY_COUNT",
+            "effective_privilege_inventory_entry_count": "RECONSTRUCTED_EFFECTIVE_PRIVILEGES_COUNT",
+        }
+        for pin in inventory_count_pins.values():
+            if type(pins[pin]) is not int or pins[pin] < 1:
+                raise ValueError(f"authenticated rehearsal producer source has an invalid {pin}")
+        if any(details[field] != pins[pin] for field, pin in inventory_count_pins.items()):
+            raise ValueError("rehearsal inventory counts differ from the accepted baseline contract")
     for field in (
         "schema_object_inventory_sha256", "default_privilege_inventory_sha256",
         "effective_privilege_inventory_sha256", "approved_release_manifest_sha256",
@@ -588,8 +612,8 @@ def _validate_rehearsal_documents(
         verifier_source_sha256=SCHEMA_READER_VERIFIER_SOURCE_SHA256,
         application_commit=candidate_sha,
         project_ref=expected_project_ref,
-        fingerprint_sha256=expected_fingerprint_sha256,
-        ledger_sha256=expected_ledger_sha256,
+        fingerprint_sha256=(raw_projection["fingerprint_sha256"] if projected else expected_fingerprint_sha256),
+        ledger_sha256=(raw_projection["ledger_sha256"] if projected else expected_ledger_sha256),
         ledger_bytes_sha256=details["migration_ledger_bytes_sha256"],
         archive_sha256=details["schema_snapshot_sha256"],
         transport_bundle_sha256=details["schema_snapshot_release_asset_sha256"],
@@ -626,6 +650,7 @@ def _validate_rehearsal_documents(
         "image_evidence": image,
         "cleanup_evidence": cleanup,
         "detail_sha256": rehearsal["bundle_sha256"],
+        **({"projection_policy_sha256": trusted_projection_policy_sha256} if projected else {}),
     }
 
 
@@ -646,6 +671,7 @@ def fetch_authenticated_rehearsal_artifact(
     trusted_controller_sha,
     require_schema_reader_attestation=False,
     now=None,
+    trusted_projection_policy_sha256=None,
 ):
     if (type(run_id) is not int or run_id < 1
             or type(expected_run_attempt) is not int or expected_run_attempt < 1):
@@ -748,6 +774,7 @@ def fetch_authenticated_rehearsal_artifact(
         repo_root=repo_root,
         require_schema_reader_attestation=require_schema_reader_attestation,
         now=now,
+        trusted_projection_policy_sha256=trusted_projection_policy_sha256,
     )
     provenance = {
         "run_id": run_id,
@@ -907,7 +934,8 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
                                  repo_full_name=None, expected_repository_id=None,
                                  expected_actor_id=None,
                                  trusted_controller_sha=None,
-                                 authenticated_bundle=None):
+                                 authenticated_bundle=None,
+                                 trusted_projection_policy_sha256=None):
     """Require fresh trusted baseline data and exact candidate SQL coverage.
 
     This accepts only a compact manifest. It deliberately rejects unknown keys so
@@ -919,6 +947,11 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
         "schema_fingerprint_sha256", "migration_ledger_sha256",
         "baseline_captured_at_utc", "candidate_sha", "rehearsal_provenance",
     }
+    projected = bool(trusted_projection_policy_sha256)
+    if projected:
+        if not isinstance(trusted_projection_policy_sha256, str) or not HEX_RE.fullmatch(trusted_projection_policy_sha256):
+            raise ValueError("trusted projection policy hash is invalid")
+        required.add("baseline_projection_policy_sha256")
     normalized_fields = {
         "migrations", "release_manifest_path", "approved_release_manifest_sha256",
         "release_id", "inventory_allowlist", "observed_inventory_deltas",
@@ -928,8 +961,10 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
     if (not isinstance(evidence, dict)
             or set(evidence) not in (required, required | normalized_fields)):
         raise ValueError("production-compatible evidence is incomplete or has unexpected fields")
-    if evidence["format"] != FORMAT:
+    if evidence["format"] != (PROJECTED_FORMAT if projected else FORMAT):
         raise ValueError("production-compatible evidence format is unsupported")
+    if projected and evidence["baseline_projection_policy_sha256"] != trusted_projection_policy_sha256:
+        raise ValueError("production evidence projection policy differs from protected configuration")
     if (not expected_project_ref or evidence["production_project_ref"] != expected_project_ref
             or not SHA_RE.fullmatch(baseline_sha or "")
             or evidence["baseline_commit_sha"] != baseline_sha):
@@ -987,11 +1022,18 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
             trusted_controller_sha=trusted_controller_sha,
             require_schema_reader_attestation=candidate_has_schema_reader_migration,
             now=now,
+            trusted_projection_policy_sha256=trusted_projection_policy_sha256,
         )
     if bundle["provenance"] != provenance:
         raise ValueError("production rehearsal provenance differs from the authenticated GitHub run")
     rehearsal_manifest = bundle["rehearsal_manifest"]
     details_manifest = bundle["detail_manifest"]
+    if projected:
+        if (candidate_has_schema_reader_migration or bundle.get("projection_policy_sha256") != trusted_projection_policy_sha256
+                or hashlib.sha256(json.dumps(details_manifest.get("baseline_projection"), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest() != trusted_projection_policy_sha256):
+            raise ValueError("authenticated projected artifact policy differs or recovery attestation unsupported")
+    elif "projection_policy_sha256" in bundle or "baseline_projection" in details_manifest:
+        raise ValueError("direct archive evidence cannot contain a projected baseline")
     if candidate_has_schema_reader_migration:
         migration_digest = next(
             change["sha256"] for change in changes
@@ -1031,7 +1073,7 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
     }
     if not isinstance(rehearsal, dict) or set(rehearsal) != rehearsal_keys:
         raise ValueError("production rehearsal evidence is incomplete or contains disallowed data")
-    if (rehearsal["passed"] is not True or rehearsal["restored_production_schema"] is not True
+    if (rehearsal["passed"] is not True or rehearsal["restored_production_schema"] is not (not projected)
             or rehearsal["production_mutations"] is not False
             or rehearsal["student_rows_read"] is not False
             or not SHA_RE.fullmatch(rehearsal["source_commit_sha"] or "")
@@ -1075,7 +1117,8 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
             if hashlib.sha256(source_blob).hexdigest() != expected_digest:
                 raise ValueError("production rehearsal source does not contain the exact candidate migration bytes")
     return {
-        "format": FORMAT,
+        "format": PROJECTED_FORMAT if projected else FORMAT,
+        **({"baseline_projection_policy_sha256": trusted_projection_policy_sha256} if projected else {}),
         "production_project_ref": expected_project_ref,
         "baseline_commit_sha": baseline_sha,
         "schema_fingerprint_sha256": expected_fingerprint_sha256,
@@ -1104,6 +1147,7 @@ def main():
     parser.add_argument("--project-ref", required=True)
     parser.add_argument("--fingerprint-sha256", required=True)
     parser.add_argument("--ledger-sha256", required=True)
+    parser.add_argument("--trusted-projection-policy-sha256")
     parser.add_argument("--repository-id", required=True)
     parser.add_argument("--actor-id", required=True)
     parser.add_argument("--controller-sha")
@@ -1148,10 +1192,12 @@ def main():
             require_schema_reader_attestation=any(
                 change["path"] == SCHEMA_READER_MIGRATION for change in changes
             ),
+            trusted_projection_policy_sha256=args.trusted_projection_policy_sha256,
         )
         details = bundle["detail_manifest"]
         evidence = {
-            "format": FORMAT,
+            "format": PROJECTED_FORMAT if args.trusted_projection_policy_sha256 else FORMAT,
+            **({"baseline_projection_policy_sha256": args.trusted_projection_policy_sha256} if args.trusted_projection_policy_sha256 else {}),
             "production_project_ref": args.project_ref,
             "baseline_commit_sha": args.baseline_sha,
             "schema_fingerprint_sha256": args.fingerprint_sha256,
@@ -1176,6 +1222,7 @@ def main():
         expected_actor_id=args.actor_id,
         trusted_controller_sha=controller_sha,
         authenticated_bundle=bundle,
+        trusted_projection_policy_sha256=args.trusted_projection_policy_sha256,
     )
     if bool(args.release_manifest_path) != bool(args.approved_manifest_sha256):
         raise ValueError("release manifest path and approved digest must be supplied together")

@@ -244,6 +244,11 @@ def configured_production_baseline(env=None):
             or not HEX_RE.fullmatch(values["schema_fingerprint_sha256"])
             or not HEX_RE.fullmatch(values["migration_ledger_sha256"])):
         raise ValueError("trusted production schema baseline variables are missing or invalid")
+    projection_pin = env.get("TRUSTED_PRODUCTION_PROJECTION_POLICY_SHA256", "")
+    if projection_pin:
+        if not HEX_RE.fullmatch(projection_pin):
+            raise ValueError("trusted production projection policy hash is invalid")
+        values["projection_policy_sha256"] = projection_pin
     return values
 
 
@@ -682,6 +687,7 @@ def verify_schema_evidence(changes, candidate_sha, repo_root, evidence,
             expected_repository_id=expected_repository_id,
             expected_actor_id=expected_actor_id,
             trusted_controller_sha=trusted_controller_sha,
+            trusted_projection_policy_sha256=trusted_production_baseline.get("projection_policy_sha256"),
         )
     return verified
 
