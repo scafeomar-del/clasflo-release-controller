@@ -13,6 +13,7 @@ import zipfile
 from datetime import datetime, timezone
 from release_controller import _github_get_bytes, _github_get_json
 from pathlib import Path
+from r1l_production_acceptance import reject_disabled_r1l_evidence
 from schema_reader_recovery import EXPECTED_SHA256 as SCHEMA_READER_MIGRATION_SHA256
 from schema_reader_recovery import EXPECTED_SOURCE as SCHEMA_READER_APPLICATION_COMMIT
 
@@ -880,6 +881,7 @@ def validate_production_evidence(evidence, *, baseline_sha, candidate_sha,
     This accepts only a compact manifest. It deliberately rejects unknown keys so
     schema dumps, credentials, and student data cannot be embedded accidentally.
     """
+    reject_disabled_r1l_evidence(evidence)
     required = {
         "format", "production_project_ref", "baseline_commit_sha",
         "schema_fingerprint_sha256", "migration_ledger_sha256",
