@@ -42,6 +42,12 @@ def run(args, *, cwd=None, capture=True, timeout=3600, env=None):
 def discover_candidate_schema_evidence(source_sha, repo, *, env=None):
     """Retrieve trusted migration evidence for the selected source commit."""
     env = os.environ if env is None else env
+    from ui_only_evidence import is_candidate, build_wrapper
+    baseline = env.get("SCHEMA_BASELINE_SHA")
+    trusted = configured_production_baseline(env)
+    controller = env.get("APPROVED_CONTROLLER_SHA")
+    if is_candidate(baseline, source_sha, repo, trusted, controller):
+        return build_wrapper(baseline, source_sha, repo, trusted, controller)
     return discover_schema_evidence(
         source_sha, repo, env.get("GH_TOKEN"), env.get("GITHUB_REPOSITORY"),
         expected_repository_id=env["EXPECTED_REPOSITORY_ID"],

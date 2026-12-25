@@ -201,6 +201,20 @@ def schema_check(baseline_sha, candidate_sha, repo_root, evidence=None,
                  trusted_controller_sha=None):
     try:
         changes = migration_changes(baseline_sha, candidate_sha, repo_root)
+        from ui_only_evidence import is_candidate, is_wrapper, build_wrapper, verify_reuse
+        if is_wrapper(evidence) or (evidence is None and is_candidate(
+                baseline_sha, candidate_sha, repo_root, trusted_production_baseline,
+                trusted_controller_sha)):
+            if evidence is None:
+                evidence = build_wrapper(baseline_sha, candidate_sha, repo_root,
+                                         trusted_production_baseline, trusted_controller_sha)
+            verified = verify_reuse(
+                evidence, changes, baseline_sha, candidate_sha, repo_root,
+                github_token, repo_full_name, expected_repository_id,
+                expected_actor_id, trusted_production_baseline, trusted_controller_sha)
+            return {"compatible": True, "baseline_sha": baseline_sha,
+                    "candidate_sha": candidate_sha, "migration_changes": changes,
+                    "verified_migrations": verified}
         if not changes:
             return {"compatible": True, "baseline_sha": baseline_sha,
                     "candidate_sha": candidate_sha, "migration_changes": [],
@@ -275,6 +289,12 @@ def validate_schema_result(schema, baseline_sha, candidate_sha, evidence):
             raise ValueError("schema evidence was supplied without migration changes")
         return schema
 
+    from ui_only_evidence import is_wrapper, unwrap_shape
+    if is_wrapper(evidence):
+        # The prior evidence retains its genuine source identity. Structural
+        # validation unwraps only the reviewed format; schema_check above
+        # independently reauthenticates it and the exact UI-only candidate.
+        evidence = unwrap_shape(evidence, baseline_sha, candidate_sha)
     evidence_keys = {
         "independent_verification", "candidate_sha", "verified_migrations", "verification",
     }
