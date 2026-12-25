@@ -46,6 +46,20 @@ jobs:
           path: source
           fetch-depth: 0
           persist-credentials: false
+      - id: route
+        name: Classify exact production approval record
+        working-directory: source
+        run: |
+          set -euo pipefail
+          RECORD='.release/production-configurations/manual-grade-978d967b8d2b.json'
+          changes=$(git diff --name-status "$GITHUB_SHA^1" "$GITHUB_SHA")
+          names=$(git diff --name-only "$GITHUB_SHA^1" "$GITHUB_SHA")
+          if grep -Fxq "$RECORD" <<<"$names"; then
+            [[ "$changes" == $'A\t'"$RECORD" ]] || { echo "Activation record must be the sole addition"; exit 1; }
+            echo 'mode=manual-grade-activation' >> "$GITHUB_OUTPUT"
+          else
+            echo 'mode=candidate' >> "$GITHUB_OUTPUT"
+          fi
       - name: Fail closed on emergency stop or identity drift
         env:
           EMERGENCY_STOP: ${{ inputs.emergency_stop }}
@@ -114,6 +128,7 @@ jobs:
           project_id: clasflo-production-20261128
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - id: verify
+        if: steps.route.outputs.mode == 'candidate'
         name: Verify personal merge, exact candidate, schema, digest, provenance, and freshness
         working-directory: source
         env:
@@ -141,6 +156,7 @@ jobs:
           CONTROLLER_DIR: ../controller
         run: python3 ../controller/scripts/promote_release.py
       - name: Deploy the verified immutable digest with the existing health and rollback checks
+        if: steps.route.outputs.mode == 'candidate'
         working-directory: source
         env:
           APPROVAL_MODE: verified-human-candidate-merge
@@ -165,3 +181,14 @@ jobs:
           CLASFLO_GOOGLE_PICKER_API_KEY: ${{ secrets.picker_api_key }}
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/cloud_run_release.py release
+
+      - name: Verify and activate the exact same-image manual grade configuration
+        if: steps.route.outputs.mode == 'manual-grade-activation'
+        working-directory: source
+        env:
+          CONTROLLER_SHA: ${{ inputs.controller_sha }}
+          PREPARATION_CONTROLLER_SHAS_JSON: ${{ inputs.preparation_controller_shas_json }}
+          EMERGENCY_STOP: ${{ inputs.emergency_stop }}
+          CLASFLO_NEG_NAME: ${{ inputs.neg_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ../controller/scripts/manual_grade_activation.py
