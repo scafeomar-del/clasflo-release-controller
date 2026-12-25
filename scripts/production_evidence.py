@@ -760,6 +760,17 @@ def fetch_authenticated_rehearsal_artifact(
             or "sha256:" + hashlib.sha256(artifact_bytes).hexdigest() != artifact_digest):
         raise ValueError("production rehearsal artifact bytes differ from authenticated GitHub metadata")
     documents, raw_files = _read_rehearsal_artifact(artifact_bytes)
+    from retake716_evidence_pin import rehearsal_controller
+    evidence_controller_sha = rehearsal_controller(
+        release_controller=trusted_controller_sha, run=run,
+        artifact_id=artifact_id, artifact_digest=artifact_digest,
+        candidate=candidate_sha, baseline=baseline_sha,
+        repo=repo_full_name, repo_id=expected_repository_id,
+        actor_id=expected_actor_id, project=expected_project_ref,
+        fingerprint=expected_fingerprint_sha256, ledger=expected_ledger_sha256,
+        policy=trusted_projection_policy_sha256,
+        storage_attestation=require_schema_reader_attestation,
+    )
     parsed = _validate_rehearsal_documents(
         documents,
         raw_files,
@@ -770,7 +781,7 @@ def fetch_authenticated_rehearsal_artifact(
         expected_fingerprint_sha256=expected_fingerprint_sha256,
         expected_ledger_sha256=expected_ledger_sha256,
         producer_constants=producer_constants,
-        trusted_controller_sha=trusted_controller_sha,
+        trusted_controller_sha=evidence_controller_sha,
         repo_root=repo_root,
         require_schema_reader_attestation=require_schema_reader_attestation,
         now=now,
