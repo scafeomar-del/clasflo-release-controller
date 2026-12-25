@@ -1,4 +1,4 @@
-"""One narrowly typed schema-evidence carry-forward for reviewed ClasFlo UI PR #708.
+"""Narrowly typed schema-evidence carry-forward for reviewed ClasFlo UI PRs #708 and #713.
 
 Never relabel the prior rehearsal as an execution against the new candidate.
 The only reusable facts are authenticated previous schema evidence and the
@@ -56,6 +56,24 @@ PROMOTE = ".github/workflows/promote-production-release.yml"
 COMPAT = "scripts/release_workflow_compatibility_test.py"
 SUPPORT = {PREP, PROMOTE, COMPAT}
 FORMAT = "clasflo-ui-only-deployed-schema-reuse/v1"
+PENCIL_FORMAT = "clasflo-ui-only-deployed-schema-reuse/v2"
+PENCIL_HEAD = "198d1b531066fc93da8d595e41101d187ca777b2"
+PENCIL_MERGE = "63bae80ef45f6d4874ac13e2a52e16527d01484d"
+PENCIL_PATCH = "00a1da3e59f47927b6e0add98a8dc22ee737833102a6a339d1b0a6ab8a7f658b"
+PENCIL_RUNS = {
+    51732406617: ("Google Forms and retake safety", {"regression-and-build", "db-concurrency"}),
+    51732406596: ("Bulk Return Grades retake protection", {"return-grade-safety"}),
+    51732406778: ("Google Forms isolated retake browser", {"synthetic-browser"}),
+    51732406674: ("Graded print validation", {"Print lint and TypeScript"}),
+}
+COMPACT_SOURCE = "4c54a9853d01fb03baa297e33784484880fe9af3"
+COMPACT_MERGE = "c3f8988a93d325c2820a090e4df43105f9464aef"
+COMPACT_CONTROLLER = "c554b196b83b61b9efd560bd21c3ab0af07a2036"
+COMPACT_MANIFEST_PATH = ".release/production-candidates/" + COMPACT_SOURCE + ".json"
+COMPACT_MANIFEST_HASH = "8ff834f7e63e9806d30ac0868c8c3f68ccfba906bcc1c4779628279b3a4461bf"
+COMPACT_PROMOTION_RUN = 51724894189
+COMPACT_PROMOTION_JOB = 159900079749
+
 
 
 def require(ok, error):
@@ -100,7 +118,7 @@ def expected_support_files(root, new_controller):
     return {PREP: prep.encode(), PROMOTE: promote.encode(), COMPAT: compat.encode()}
 
 
-def is_candidate(baseline, candidate, root, trusted_baseline, controller):
+def is_original_candidate(baseline, candidate, root, trusted_baseline, controller):
     """Opt in only to the exact current reviewed UI/caller tree. Other sources
     continue to require the original evidence mechanism; no generic fallback."""
     if baseline != BASELINE or trusted_baseline != TRUST or not r.SHA_RE.fullmatch(controller or ""):
@@ -112,6 +130,42 @@ def is_candidate(baseline, candidate, root, trusted_baseline, controller):
             git(root, "show", candidate + ":" + path) == raw for path, raw in expected.items())
     except (subprocess.CalledProcessError, ValueError):
         return False
+
+
+def expected_pencil_support_files(root, new_controller):
+    require(r.SHA_RE.fullmatch(new_controller or "") and new_controller not in {
+        PRIOR_CONTROLLER, ACTIVATION_CONTROLLER, COMPACT_CONTROLLER
+    }, "new controller identity required")
+    prep = git(root, "show", PENCIL_MERGE + ":" + PREP).decode()
+    promote = git(root, "show", PENCIL_MERGE + ":" + PROMOTE).decode()
+    compat = git(root, "show", PENCIL_MERGE + ":" + COMPAT).decode()
+    prep = replace_once(prep, "prepare.yml@" + COMPACT_CONTROLLER, "prepare.yml@" + new_controller)
+    prep = replace_once(prep, "      controller_sha: " + COMPACT_CONTROLLER, "      controller_sha: " + new_controller)
+    prep = replace_once(prep, "promotion_controller_sha: " + COMPACT_CONTROLLER, "promotion_controller_sha: " + new_controller)
+    promote = replace_once(promote, "promote-production.yml@" + COMPACT_CONTROLLER, "promote-production.yml@" + new_controller)
+    promote = replace_once(promote, "      controller_sha: " + COMPACT_CONTROLLER, "      controller_sha: " + new_controller)
+    promote = replace_once(promote, '"' + COMPACT_CONTROLLER + '"]', '"' + COMPACT_CONTROLLER + '","' + new_controller + '"]')
+    compat = replace_once(compat, 'PRODUCTION_PREPARATION_SHA = "' + COMPACT_CONTROLLER + '"', 'PRODUCTION_PREPARATION_SHA = "' + new_controller + '"')
+    compat = replace_once(compat, 'PRODUCTION_PROMOTION_SHA = "' + COMPACT_CONTROLLER + '"', 'PRODUCTION_PROMOTION_SHA = "' + new_controller + '"')
+    compat = replace_once(compat, '"' + PRIOR_CONTROLLER + '", preparation]', '"' + PRIOR_CONTROLLER + '", "' + COMPACT_CONTROLLER + '", preparation]')
+    return {PREP: prep.encode(), PROMOTE: promote.encode(), COMPAT: compat.encode()}
+
+
+def is_pencil_candidate(baseline, candidate, root, trusted_baseline, controller):
+    if baseline != BASELINE or trusted_baseline != TRUST or not r.SHA_RE.fullmatch(controller or ""):
+        return False
+    try:
+        r.verify_commit_range(PENCIL_MERGE, candidate, root)
+        expected = expected_pencil_support_files(root, controller)
+        return names(root, PENCIL_MERGE, candidate) == SUPPORT and all(
+            git(root, "show", candidate + ":" + path) == raw for path, raw in expected.items())
+    except (subprocess.CalledProcessError, ValueError):
+        return False
+
+
+def is_candidate(baseline, candidate, root, trusted_baseline, controller):
+    return (is_original_candidate(baseline, candidate, root, trusted_baseline, controller)
+            or is_pencil_candidate(baseline, candidate, root, trusted_baseline, controller))
 
 
 def wrapper_fields(candidate, old_evidence):
@@ -130,15 +184,25 @@ def wrapper_fields(candidate, old_evidence):
     }
 
 
+def pencil_wrapper_fields(candidate, old_evidence):
+    return dict(wrapper_fields(candidate, old_evidence),
+                format=PENCIL_FORMAT, reviewed_ui_merge=PENCIL_MERGE,
+                reviewed_ui_patch_sha256=PENCIL_PATCH,
+                prior_ui_candidate_sha=COMPACT_SOURCE,
+                prior_ui_manifest_sha256=COMPACT_MANIFEST_HASH,
+                prior_ui_promotion_commit=COMPACT_MERGE)
+
+
 def is_wrapper(evidence):
-    return isinstance(evidence, dict) and evidence.get("format") == FORMAT
+    return isinstance(evidence, dict) and evidence.get("format") in (FORMAT, PENCIL_FORMAT)
 
 
 def unwrap_shape(evidence, baseline, candidate):
     require(is_wrapper(evidence) and baseline == BASELINE and r.SHA_RE.fullmatch(candidate or ""), "invalid UI-only schema evidence type or source")
     old = evidence.get("prior_evidence")
     require(isinstance(old, dict) and not is_wrapper(old) and old.get("candidate_sha") == PRIOR_SOURCE, "only the exact prior source evidence may be carried forward")
-    require(evidence == wrapper_fields(candidate, old) and type(evidence["already_deployed_ledger_count"]) is int,
+    expected = pencil_wrapper_fields(candidate, old) if evidence["format"] == PENCIL_FORMAT else wrapper_fields(candidate, old)
+    require(evidence == expected and type(evidence["already_deployed_ledger_count"]) is int,
             "UI-only evidence metadata differs from the one reviewed route")
     return old
 
@@ -155,6 +219,8 @@ def original_manifest(root, candidate):
 
 def build_wrapper(baseline, candidate, root, trusted_baseline, controller):
     require(is_candidate(baseline, candidate, root, trusted_baseline, controller), "candidate is outside the exact UI-only carry-forward scope")
+    if is_pencil_candidate(baseline, candidate, root, trusted_baseline, controller):
+        return pencil_wrapper_fields(candidate, original_manifest(root, candidate)["schema_evidence"])
     return wrapper_fields(candidate, original_manifest(root, candidate)["schema_evidence"])
 
 
@@ -177,7 +243,10 @@ def verified_run(api, run_id, head, event, name):
 def verify_reuse(evidence, changes, baseline, candidate, root, token, repo,
                  repository_id, actor_id, trusted_baseline, controller, *, api=None):
     require(repo == REPO and str(repository_id) == REPO_ID and str(actor_id) == OWNER and bool(token), "UI-only reuse requires verified owner/repository and GitHub authentication")
-    require(is_candidate(baseline, candidate, root, trusted_baseline, controller), "UI-only candidate tree differs from the exact reviewed source and caller pin changes")
+    if isinstance(evidence, dict) and evidence.get("format") == PENCIL_FORMAT:
+        return verify_pencil_reuse(evidence, changes, baseline, candidate, root, token, repo,
+                                  repository_id, actor_id, trusted_baseline, controller, api=api)
+    require(is_original_candidate(baseline, candidate, root, trusted_baseline, controller), "UI-only candidate tree differs from the exact reviewed source and caller pin changes")
     old = unwrap_shape(evidence, baseline, candidate)
     manifest = original_manifest(root, candidate)
     require(old == manifest["schema_evidence"], "carried-forward evidence differs from authenticated prior manifest")
@@ -225,4 +294,61 @@ def verify_reuse(evidence, changes, baseline, candidate, root, token, repo,
         expected_actor_id=actor_id, baseline_sha=baseline,
         trusted_production_baseline=trusted_baseline, trusted_controller_sha=PRIOR_CONTROLLER)
     require(verified == manifest["schema"]["verified_migrations"], "prior migration evidence result differs from the approved manifest")
+    return verified
+
+def verify_pencil_reuse(evidence, changes, baseline, candidate, root, token, repo,
+                        repository_id, actor_id, trusted_baseline, controller, *, api=None):
+    """Extend only the authenticated compact release by the reviewed #713 patch.
+
+    Reauthenticate v1 at its real candidate and controller, then verify the
+    previous personal promotion, exact new UI merge, and all #713 hosted jobs.
+    """
+    require(repo == REPO and str(repository_id) == REPO_ID and str(actor_id) == OWNER and bool(token),
+            "pencil reuse requires verified owner/repository and GitHub authentication")
+    require(is_pencil_candidate(baseline, candidate, root, trusted_baseline, controller),
+            "pencil candidate is outside the exact reviewed tree")
+    old = unwrap_shape(evidence, baseline, candidate)
+    raw = git(root, "show", COMPACT_MERGE + ":" + COMPACT_MANIFEST_PATH)
+    require(sha(raw) == COMPACT_MANIFEST_HASH and git(root, "show", candidate + ":" + COMPACT_MANIFEST_PATH) == raw,
+            "prior UI release manifest identity changed")
+    manifest = r.validate_candidate_manifest(json.loads(raw))
+    require(manifest["source_sha"] == COMPACT_SOURCE and manifest["schema_baseline_sha"] == BASELINE
+            and manifest["controller_sha"] == manifest["promotion_controller_sha"] == COMPACT_CONTROLLER,
+            "prior UI release binding differs")
+    require(manifest["schema_evidence"] == wrapper_fields(COMPACT_SOURCE, old),
+            "prior UI schema evidence differs from exact v1 wrapper")
+    require(r.migration_changes(COMPACT_SOURCE, candidate, root) == [],
+            "new or changed migrations are forbidden")
+    require(names(root, COMPACT_SOURCE, COMPACT_MERGE) == {COMPACT_MANIFEST_PATH}
+            and git(root, "rev-list", "--parents", "-n", "1", COMPACT_MERGE).decode().split() == [COMPACT_MERGE, COMPACT_SOURCE],
+            "previous release is not the exact personal manifest-only commit")
+    require(names(root, COMPACT_MERGE, PENCIL_MERGE) == UI_PATHS
+            and sha(git(root, "diff", "--binary", COMPACT_MERGE, PENCIL_MERGE)) == PENCIL_PATCH
+            and git(root, "rev-list", "--parents", "-n", "1", PENCIL_MERGE).decode().split() == [PENCIL_MERGE, COMPACT_MERGE, PENCIL_HEAD],
+            "pencil merge is not the exact reviewed and tested patch")
+    api = api or (lambda path: r._github_get_json("https://api.github.com/" + path, token))
+    pr = r.fetch_merged_pr_for_commit(REPO, COMPACT_MERGE, api)
+    require(pr.get("number") == 712, "previous compact release PR differs")
+    r.verify_human_authorization(pr, allowed_actor_id=OWNER, commit_sha=COMPACT_MERGE, source_sha=COMPACT_SOURCE)
+    run, jobs = verified_run(api, COMPACT_PROMOTION_RUN, COMPACT_MERGE, "push",
+                             "Promote personally approved production candidate")
+    require(run.get("path") == PROMOTE and len(jobs) == 1 and jobs[0].get("id") == COMPACT_PROMOTION_JOB,
+            "previous compact promotion workflow identity differs")
+    required_steps = {
+        "Verify personal merge, exact candidate, schema, digest, provenance, and freshness",
+        "Deploy the verified immutable digest with the existing health and rollback checks",
+    }
+    require(required_steps <= {step.get("name") for step in jobs[0].get("steps", []) if step.get("conclusion") == "success"},
+            "previous compact promotion verification or deployment did not succeed")
+    pr = r.fetch_merged_pr_for_commit(REPO, PENCIL_MERGE, api)
+    require(pr.get("number") == 713 and pr.get("merged") is True and pr.get("head", {}).get("sha") == PENCIL_HEAD
+            and str(pr.get("merged_by", {}).get("id")) == OWNER
+            and str((pr.get("head", {}).get("repo") or {}).get("id")) == REPO_ID,
+            "pencil UI integration provenance differs")
+    for run_id, (name, expected_jobs) in PENCIL_RUNS.items():
+        _, jobs = verified_run(api, run_id, PENCIL_HEAD, "pull_request", name)
+        require({j.get("name") for j in jobs} == expected_jobs, "pencil CI jobs differ from exact reviewed checks")
+    verified = verify_reuse(manifest["schema_evidence"], changes, baseline, COMPACT_SOURCE, root,
+                            token, repo, repository_id, actor_id, trusted_baseline, COMPACT_CONTROLLER, api=api)
+    require(verified == manifest["schema"]["verified_migrations"], "previous UI migration evidence differs from the approved manifest")
     return verified

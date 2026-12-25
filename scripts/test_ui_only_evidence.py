@@ -45,13 +45,13 @@ class UiEvidenceReuseTest(unittest.TestCase):
         for repo, rid, actor, token in [("other/repo",u.REPO_ID,u.OWNER,"x"),(u.REPO,"1",u.OWNER,"x"),(u.REPO,u.REPO_ID,"1","x"),(u.REPO,u.REPO_ID,u.OWNER,"")]:
             with self.subTest(repo=repo, rid=rid, actor=actor), self.assertRaises(ValueError):
                 u.verify_reuse(WRAPPER, [], u.BASELINE, CANDIDATE, ".", token, repo, rid, actor, u.TRUST, NEW)
-        with patch.object(u,"is_candidate",return_value=False), self.assertRaises(ValueError):
+        with patch.object(u,"is_original_candidate",return_value=False), self.assertRaises(ValueError):
             u.verify_reuse(WRAPPER, [], u.BASELINE, CANDIDATE, ".", "x", u.REPO,u.REPO_ID,u.OWNER,u.TRUST,NEW)
 
     def test_prior_artifact_substitution_or_new_migration_rejected(self):
-        with patch.object(u,"is_candidate",return_value=True), patch.object(u,"original_manifest",return_value={"schema_evidence":dict(OLD, fake=True)}), self.assertRaisesRegex(ValueError,"carried-forward evidence"):
+        with patch.object(u,"is_original_candidate",return_value=True), patch.object(u,"original_manifest",return_value={"schema_evidence":dict(OLD, fake=True)}), self.assertRaisesRegex(ValueError,"carried-forward evidence"):
             u.verify_reuse(WRAPPER, [], u.BASELINE,CANDIDATE,".","x",u.REPO,u.REPO_ID,u.OWNER,u.TRUST,NEW)
-        with patch.object(u,"is_candidate",return_value=True), patch.object(u,"original_manifest",return_value={"schema_evidence":OLD}), patch.object(r,"migration_changes",return_value=[{"status":"A","path":"supabase/migrations/new.sql"}]), self.assertRaisesRegex(ValueError,"new or altered migrations"):
+        with patch.object(u,"is_original_candidate",return_value=True), patch.object(u,"original_manifest",return_value={"schema_evidence":OLD}), patch.object(r,"migration_changes",return_value=[{"status":"A","path":"supabase/migrations/new.sql"}]), self.assertRaisesRegex(ValueError,"new or altered migrations"):
             u.verify_reuse(WRAPPER, [], u.BASELINE,CANDIDATE,".","x",u.REPO,u.REPO_ID,u.OWNER,u.TRUST,NEW)
 
     def test_workflow_actor_attempt_job_and_source_required(self):
@@ -80,6 +80,89 @@ class UiEvidenceReuseTest(unittest.TestCase):
         with patch.object(r,"migration_changes",return_value=changes), patch.object(u,"is_candidate",return_value=False), patch.object(r,"verify_schema_evidence",return_value=verified) as normal:
             r.schema_check(u.BASELINE,CANDIDATE,".",evidence=OLD)
             normal.assert_called_once()
+
+class PencilEvidenceReuseTest(unittest.TestCase):
+    def test_new_wrapper_has_original_evidence_and_exact_predecessor(self):
+        wrapper = u.pencil_wrapper_fields(CANDIDATE, OLD)
+        self.assertEqual(u.unwrap_shape(wrapper, u.BASELINE, CANDIDATE), OLD)
+        self.assertEqual(wrapper["format"], u.PENCIL_FORMAT)
+        self.assertEqual(wrapper["prior_ui_candidate_sha"], u.COMPACT_SOURCE)
+        self.assertEqual(wrapper["reviewed_ui_merge"], u.PENCIL_MERGE)
+        for key, value in [
+            ("prior_ui_manifest_sha256", "0"*64), ("prior_ui_candidate_sha", "c"*40),
+            ("prior_ui_promotion_commit", "c"*40), ("reviewed_ui_patch_sha256", "0"*64),
+            ("reviewed_ui_merge", u.UI_MERGE), ("new_migrations", ["unexpected"]),
+            ("prior_evidence", WRAPPER), ("format", u.FORMAT),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                u.unwrap_shape(dict(wrapper, **{key:value}), u.BASELINE, CANDIDATE)
+
+    def test_new_route_is_not_a_generic_ui_bypass(self):
+        expected = {p: p.encode() for p in u.SUPPORT}
+        with patch.object(r,"verify_commit_range"), patch.object(u,"names",return_value=u.SUPPORT), patch.object(u,"expected_pencil_support_files",return_value=expected), patch.object(u,"git",side_effect=lambda root,*args: expected[args[-1].split(":",1)[1]]):
+            self.assertTrue(u.is_pencil_candidate(u.BASELINE,CANDIDATE,".",u.TRUST,NEW))
+            self.assertFalse(u.is_pencil_candidate(u.BASELINE,CANDIDATE,".",None,NEW))
+            self.assertFalse(u.is_pencil_candidate("0"*40,CANDIDATE,".",u.TRUST,NEW))
+            with patch.object(u,"names",return_value=u.SUPPORT | {"app/api/grade/route.ts"}):
+                self.assertFalse(u.is_pencil_candidate(u.BASELINE,CANDIDATE,".",u.TRUST,NEW))
+            with patch.object(u,"git",return_value=b"modified"):
+                self.assertFalse(u.is_pencil_candidate(u.BASELINE,CANDIDATE,".",u.TRUST,NEW))
+        # A v1 wrapper must not authorize a v2 candidate.
+        with patch.object(u,"is_original_candidate",return_value=False), patch.object(u,"is_pencil_candidate",return_value=True), self.assertRaises(ValueError):
+            u.verify_reuse(WRAPPER, [],u.BASELINE,CANDIDATE,".","token",u.REPO,u.REPO_ID,u.OWNER,u.TRUST,NEW)
+
+    def test_prior_promotion_and_new_exact_workflow_chain(self):
+        evidence = u.pencil_wrapper_fields(CANDIDATE, OLD)
+        prior = {"source_sha":u.COMPACT_SOURCE, "schema_baseline_sha":u.BASELINE,
+                 "controller_sha":u.COMPACT_CONTROLLER, "promotion_controller_sha":u.COMPACT_CONTROLLER,
+                 "schema_evidence":u.wrapper_fields(u.COMPACT_SOURCE,OLD), "schema":{"verified_migrations":["exact-prior"]}}
+        raw = __import__("json").dumps(prior).encode()
+        patch_bytes = b"reviewed-patch"
+        def fake_git(root,*args):
+            if args[0]=="show": return raw
+            if args[0]=="diff": return patch_bytes
+            if args[-1]==u.COMPACT_MERGE: return f"{u.COMPACT_MERGE} {u.COMPACT_SOURCE}".encode()
+            return f"{u.PENCIL_MERGE} {u.COMPACT_MERGE} {u.PENCIL_HEAD}".encode()
+        def fake_names(root,old,new):
+            return {u.COMPACT_MANIFEST_PATH} if old==u.COMPACT_SOURCE else u.UI_PATHS
+        def fake_sha(raw_bytes):
+            return u.COMPACT_MANIFEST_HASH if raw_bytes==raw else u.PENCIL_PATCH
+        promotion = {"path":u.PROMOTE}
+        promotion_job = {"id":u.COMPACT_PROMOTION_JOB,"steps":[
+          {"name":"Verify personal merge, exact candidate, schema, digest, provenance, and freshness","conclusion":"success"},
+          {"name":"Deploy the verified immutable digest with the existing health and rollback checks","conclusion":"success"}]}
+        pencil_pr = {"number":713,"merged":True,"head":{"sha":u.PENCIL_HEAD,"repo":{"id":u.REPO_ID}},"merged_by":{"id":u.OWNER}}
+        def fake_run(api,run_id,head,event,name):
+            if run_id==u.COMPACT_PROMOTION_RUN:
+                self.assertEqual(head,u.COMPACT_MERGE)
+                return promotion,[promotion_job]
+            self.assertEqual(head,u.PENCIL_HEAD)
+            return {},[{"name":n} for n in u.PENCIL_RUNS[run_id][1]]
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for obj,attr,kwargs in [
+                (u,"is_pencil_candidate",{"return_value":True}), (u,"git",{"side_effect":fake_git}),
+                (u,"names",{"side_effect":fake_names}), (u,"sha",{"side_effect":fake_sha}),
+                (r,"validate_candidate_manifest",{"side_effect":lambda m:m}),
+                (r,"migration_changes",{"return_value":[]}),
+                (r,"fetch_merged_pr_for_commit",{"side_effect":lambda repo,merge,api:{"number":712} if merge==u.COMPACT_MERGE else pencil_pr}),
+                (r,"verify_human_authorization",{}), (u,"verified_run",{"side_effect":fake_run}),
+                (u,"verify_reuse",{"return_value":["exact-prior"]}),
+            ]:
+                stack.enter_context(patch.object(obj,attr,**kwargs))
+            def check():
+                return u.verify_pencil_reuse(evidence,[],u.BASELINE,CANDIDATE,".","token",u.REPO,u.REPO_ID,u.OWNER,u.TRUST,NEW,api=lambda _:None)
+            self.assertEqual(check(),["exact-prior"])
+            u.verify_reuse.assert_called_with(prior["schema_evidence"],[],u.BASELINE,u.COMPACT_SOURCE,".","token",u.REPO,u.REPO_ID,u.OWNER,u.TRUST,u.COMPACT_CONTROLLER,api=unittest.mock.ANY)
+            with patch.object(r,"migration_changes",return_value=[{"path":"supabase/migrations/new.sql"}]), self.assertRaisesRegex(ValueError,"new or changed migrations"):
+                check()
+            with patch.dict(promotion_job,steps=[]), self.assertRaisesRegex(ValueError,"promotion verification"):
+                check()
+            with patch.dict(pencil_pr,merged=False), self.assertRaisesRegex(ValueError,"integration provenance"):
+                check()
+            with patch.object(u,"verified_run",side_effect=lambda api,run_id,head,event,name: (promotion,[promotion_job]) if run_id==u.COMPACT_PROMOTION_RUN else ({},[{"name":"unexpected"}])), self.assertRaisesRegex(ValueError,"CI jobs"):
+                check()
+
 
 if __name__ == "__main__":
     unittest.main()
