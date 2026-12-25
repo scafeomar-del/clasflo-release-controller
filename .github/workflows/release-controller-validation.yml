@@ -6,6 +6,8 @@ on:
       - 'scripts/release_controller.py'
       - 'scripts/prepare_release.py'
       - 'scripts/promote_release.py'
+      - 'scripts/manual_grade_activation.py'
+      - 'scripts/test_manual_grade_activation.py'
       - 'scripts/production_evidence.py'
       - 'scripts/create_candidate_pr.py'
       - 'scripts/test_release_controller.py'
