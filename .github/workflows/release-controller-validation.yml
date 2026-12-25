@@ -7,6 +7,8 @@ on:
       - 'scripts/prepare_release.py'
       - 'scripts/promote_release.py'
       - 'scripts/manual_grade_activation.py'
+      - 'scripts/ui_only_evidence.py'
+      - 'scripts/test_ui_only_evidence.py'
       - 'scripts/test_manual_grade_activation.py'
       - 'scripts/production_evidence.py'
       - 'scripts/create_candidate_pr.py'
