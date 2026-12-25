@@ -78,8 +78,17 @@ def verify_production_candidate_only():
             validate_candidate_manifest(manifest)
             source_sha = manifest["source_sha"]
             validate_candidate_pr_paths(changed, source_sha, environment="production")
-            if manifest["source_sha"] != source_sha or candidate_parent != source_sha:
-                raise ValueError("production candidate merge does not immediately follow its exact source SHA")
+            if manifest["source_sha"] != source_sha:
+                raise ValueError("production candidate source mismatch")
+            if candidate_parent != source_sha:
+                from release_controller import verify_retake716_pin_handoff
+                if (manifest["controller_sha"] != controller_sha
+                        or manifest["promotion_controller_sha"] != controller_sha):
+                    raise ValueError("production candidate pin handoff requires exact executing controller")
+                verify_retake716_pin_handoff(
+                    source_sha, candidate_parent, ".",
+                    approved_controller_sha=controller_sha,
+                    preparation_controller_sha=manifest["controller_sha"])
             verify_human_authorization(
                 candidate_pr, allowed_actor_id=os.environ["ALLOWED_ACTOR_ID"],
                 commit_sha=candidate_commit, source_sha=candidate_parent)

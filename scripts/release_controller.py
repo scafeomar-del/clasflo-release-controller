@@ -1736,6 +1736,41 @@ def normalize_production_deploy_checkout_depth(content, *, require_correction):
     return content[:match.start()] + normalized_job + content[match.end():]
 
 
+def verify_retake716_pin_handoff(source_sha, target_sha, repo_root, *,
+                                   approved_controller_sha, preparation_controller_sha=None,
+                                   allow_manifest=False):
+    """Prove the pin-only transition without accepting a different app source."""
+    from retake716_evidence_pin import SOURCE, PIN_PATHS, CANDIDATE_METADATA, expected_pin_files
+    if (source_sha != SOURCE or not SHA_RE.fullmatch(target_sha or "")
+            or not SHA_RE.fullmatch(approved_controller_sha or "")
+            or (preparation_controller_sha is not None
+                and preparation_controller_sha != approved_controller_sha)):
+        raise ValueError("not the exact #716 pinned workflow handoff")
+    run_git(repo_root, "merge-base", "--is-ancestor", source_sha, target_sha)
+    raw = run_git(repo_root, "diff", "--raw", "--no-renames",
+                  source_sha, target_sha).stdout.decode().splitlines()
+    changes = {}
+    for line in raw:
+        header, path = line.split("\t", 1)
+        before, after, _, _, status = header.split()
+        changes[path] = (before, after, status)
+    allowed = {CANDIDATE_METADATA} if allow_manifest else set()
+    if not PIN_PATHS <= set(changes) or set(changes) - PIN_PATHS - allowed:
+        raise ValueError("#716 handoff contains changes beyond the exact controller pins")
+    if (any(changes[path] != (":100644", "100644", "M") for path in PIN_PATHS)
+            or (CANDIDATE_METADATA in changes
+                and changes[CANDIDATE_METADATA] != (":000000", "100644", "A"))):
+        raise ValueError("#716 handoff changes an unexpected file type or status")
+    originals = {path: run_git(repo_root, "show", f"{source_sha}:{path}").stdout.decode()
+                 for path in PIN_PATHS}
+    expected = expected_pin_files(originals, approved_controller_sha)
+    for path, contents in expected.items():
+        actual = run_git(repo_root, "show", f"{target_sha}:{path}").stdout.decode()
+        if actual != contents:
+            raise ValueError("#716 handoff differs from the exact workflow pin correction")
+    return True
+
+
 def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, approved_controller_sha=None,
                      approved_preparation_controller_sha=None,
                      candidate_manifest_commit_sha=None, current_controller_sha=None):
@@ -1749,6 +1784,16 @@ def verify_freshness(source_sha, main_first_parent_sha, repo_root=None, *, appro
                       if path.startswith((".release/candidates/", ".release/production-candidates/"))
                       and path.endswith(".json")]
     workflow_paths = [path for path in changed if path in RELEASE_WORKFLOW_PIN_FILES]
+    from retake716_evidence_pin import SOURCE as RETAKE716_SOURCE, PIN_PATHS as RETAKE716_PIN_PATHS
+    if source_sha == RETAKE716_SOURCE and set(changed) & RETAKE716_PIN_PATHS:
+        if current_controller_sha is not None and current_controller_sha != approved_controller_sha:
+            raise ValueError("#716 handoff does not use the exact executing controller")
+        verify_retake716_pin_handoff(
+            source_sha, main_first_parent_sha, repo_root,
+            approved_controller_sha=approved_controller_sha,
+            preparation_controller_sha=approved_preparation_controller_sha,
+            allow_manifest=True)
+        return
     if len(metadata_paths) == len(changed):
         return
     if (not changed or approved_controller_sha is None
